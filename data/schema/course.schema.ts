@@ -229,7 +229,7 @@ const QuizQuestionSchema = z.object({
 });
 
 const QuizBankSchema = z.object({
-  questions: z.array(QuizQuestionSchema).min(10),
+  questions: z.array(QuizQuestionSchema),
   defaultTimeMinutes: z.number().int().positive().optional(),
   competencyFilters: z.array(nonEmptyString).optional(),
 });
