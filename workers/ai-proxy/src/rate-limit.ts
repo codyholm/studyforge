@@ -6,7 +6,7 @@ interface SlidingWindow {
 }
 
 const windows = new Map<string, SlidingWindow>();
-const freeTotals = new Map<string, number>();
+const freeWindows = new Map<string, SlidingWindow>();
 const activeRequests = new Map<string, number>();
 
 function keyFor(deviceId: string, authType: AuthType) {
@@ -19,9 +19,13 @@ export function checkRateLimit(deviceId: string, authType: AuthType, now = Date.
   reason?: string;
 } {
   if (authType === 'free') {
-    const total = freeTotals.get(deviceId) ?? 0;
-    if (total >= 1) {
-      return { allowed: false, retryAfterSeconds: 3600, reason: 'Free generation limit reached.' };
+    const freeWindowMs = 60 * 60 * 1000;
+    const existing = freeWindows.get(deviceId);
+    if (existing && now - existing.startedAt < freeWindowMs) {
+      if (existing.count >= 1) {
+        const retryAfterSeconds = Math.max(1, Math.ceil((freeWindowMs - (now - existing.startedAt)) / 1000));
+        return { allowed: false, retryAfterSeconds, reason: 'Free generation limit reached.' };
+      }
     }
     return { allowed: true };
   }
@@ -50,7 +54,14 @@ export function checkRateLimit(deviceId: string, authType: AuthType, now = Date.
 
 export function recordUsage(deviceId: string, authType: AuthType, now = Date.now()) {
   if (authType === 'free') {
-    freeTotals.set(deviceId, (freeTotals.get(deviceId) ?? 0) + 1);
+    const freeWindowMs = 60 * 60 * 1000;
+    const existing = freeWindows.get(deviceId);
+    if (!existing || now - existing.startedAt >= freeWindowMs) {
+      freeWindows.set(deviceId, { startedAt: now, count: 1 });
+    } else {
+      existing.count += 1;
+      freeWindows.set(deviceId, existing);
+    }
     return;
   }
 

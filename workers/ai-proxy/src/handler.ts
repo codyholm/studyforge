@@ -133,7 +133,6 @@ function toSSEPayload(responsePayload: ProxyCompletionResponse): string {
       finishReason: responsePayload.finishReason,
     })}\n\n`,
   );
-  chunks.push('data: [DONE]\n\n');
   return chunks.join('');
 }
 
@@ -333,6 +332,15 @@ export async function handleProxyRequest(request: Request, env: ProxyEnv): Promi
 
     if (payload.stream) {
       recordUsage(deviceId, authType);
+
+      if (idempotencyKey) {
+        idempotencyStore.set(idempotencyKey, {
+          hash: bodyHash,
+          expiresAt: now + IDEMPOTENCY_TTL_MS,
+          inProgress: false,
+        });
+      }
+
       const streamHeaders = withCors({
         'Content-Type': upstreamResponse.headers.get('content-type') ?? 'text/event-stream',
         'Cache-Control': 'no-cache',
