@@ -1,5 +1,12 @@
 export type AuthType = 'free' | 'credits' | 'byok';
 
+/** Minimal KV interface matching the Cloudflare Workers runtime. */
+export interface KVNamespace {
+  get(key: string, options?: { type?: 'text' }): Promise<string | null>;
+  put(key: string, value: string, options?: { expirationTtl?: number }): Promise<void>;
+  delete(key: string): Promise<void>;
+}
+
 export interface ProxyMessage {
   role: 'system' | 'user' | 'assistant' | 'tool';
   content: string;
@@ -38,4 +45,6 @@ export interface ProxyEnv {
   OPENAI_BASE_URL?: string;
   PROXY_DISABLE_STREAMING?: string;
   PROXY_DISABLE_RESEARCH?: string;
+  APP_SECRET?: string;
+  RATE_LIMIT?: KVNamespace;
 }

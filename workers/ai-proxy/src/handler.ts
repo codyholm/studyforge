@@ -21,7 +21,7 @@ const MAX_BODY_CHARS = 100_000;
 const CORS_HEADERS: Record<string, string> = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'POST,OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type,X-Device-ID,X-Auth-Type,X-BYOK-Key,X-Request-ID',
+  'Access-Control-Allow-Headers': 'Content-Type,Authorization,X-Device-ID,X-Auth-Type,X-BYOK-Key,X-Request-ID',
 };
 
 function cleanIdempotencyStore(now = Date.now()) {
@@ -154,6 +154,17 @@ export async function handleProxyRequest(request: Request, env: ProxyEnv): Promi
     return json(404, { error: 'Not found' });
   }
 
+  // Validate app-level authentication when APP_SECRET is configured.
+  // Skipped in local dev (no secret set) so devs can test without secrets.
+  const appSecret = env.APP_SECRET;
+  if (appSecret) {
+    const authHeader = request.headers.get('Authorization');
+    const token = authHeader?.startsWith('Bearer ') ? authHeader.slice(7) : null;
+    if (token !== appSecret) {
+      return json(401, { error: 'Unauthorized' });
+    }
+  }
+
   const deviceId = request.headers.get('x-device-id')?.trim();
   const authTypeHeader = request.headers.get('x-auth-type');
   const byokKey = request.headers.get('x-byok-key');
@@ -201,7 +212,11 @@ export async function handleProxyRequest(request: Request, env: ProxyEnv): Promi
     return json(503, { error: 'Research stage is temporarily disabled' });
   }
 
-  const rateCheck = checkRateLimit(deviceId, authType);
+  const clientIp = request.headers.get('cf-connecting-ip')
+    ?? request.headers.get('x-forwarded-for')?.split(',')[0]?.trim()
+    ?? undefined;
+
+  const rateCheck = await checkRateLimit(deviceId, authType, env.RATE_LIMIT, clientIp);
   if (!rateCheck.allowed) {
     return json(
       429,
@@ -280,7 +295,7 @@ export async function handleProxyRequest(request: Request, env: ProxyEnv): Promi
 
       const raw = (await upstreamResponse.json()) as Record<string, unknown>;
       const responsePayload = mapAnthropicResponse(raw);
-      recordUsage(deviceId, authType);
+      await recordUsage(deviceId, authType, env.RATE_LIMIT, clientIp);
 
       if (idempotencyKey) {
         idempotencyStore.set(idempotencyKey, {
@@ -331,7 +346,7 @@ export async function handleProxyRequest(request: Request, env: ProxyEnv): Promi
     }
 
     if (payload.stream) {
-      recordUsage(deviceId, authType);
+      await recordUsage(deviceId, authType, env.RATE_LIMIT, clientIp);
 
       if (idempotencyKey) {
         idempotencyStore.set(idempotencyKey, {
@@ -355,7 +370,7 @@ export async function handleProxyRequest(request: Request, env: ProxyEnv): Promi
 
     const raw = (await upstreamResponse.json()) as Record<string, unknown>;
     const responsePayload = mapOpenAIResponse(raw);
-    recordUsage(deviceId, authType);
+    await recordUsage(deviceId, authType, env.RATE_LIMIT, clientIp);
 
     if (idempotencyKey) {
       idempotencyStore.set(idempotencyKey, {

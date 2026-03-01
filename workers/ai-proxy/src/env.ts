@@ -16,5 +16,6 @@ export function readNodeEnv(): ProxyEnv {
     OPENAI_BASE_URL: process.env.OPENAI_BASE_URL,
     PROXY_DISABLE_STREAMING: process.env.PROXY_DISABLE_STREAMING,
     PROXY_DISABLE_RESEARCH: process.env.PROXY_DISABLE_RESEARCH,
+    APP_SECRET: process.env.APP_SECRET,
   };
 }

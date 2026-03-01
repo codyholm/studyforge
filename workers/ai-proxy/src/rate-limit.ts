@@ -1,80 +1,174 @@
-import type { AuthType } from './types.js';
+import type { AuthType, KVNamespace } from './types.js';
+
+// ---------------------------------------------------------------------------
+// In-memory fallback for local dev (no KV binding)
+// ---------------------------------------------------------------------------
 
 interface SlidingWindow {
   startedAt: number;
   count: number;
 }
 
-const windows = new Map<string, SlidingWindow>();
-const freeWindows = new Map<string, SlidingWindow>();
+const memoryWindows = new Map<string, SlidingWindow>();
 const activeRequests = new Map<string, number>();
 
-function keyFor(deviceId: string, authType: AuthType) {
-  return `${authType}:${deviceId}`;
+let kvFallbackWarned = false;
+
+function warnKVFallback() {
+  if (!kvFallbackWarned) {
+    // eslint-disable-next-line no-console
+    console.warn('RATE_LIMIT KV namespace not bound — using in-memory rate limiting (not suitable for production)');
+    kvFallbackWarned = true;
+  }
 }
 
-export function checkRateLimit(deviceId: string, authType: AuthType, now = Date.now()): {
-  allowed: boolean;
-  retryAfterSeconds?: number;
-  reason?: string;
-} {
-  if (authType === 'free') {
-    const freeWindowMs = 60 * 60 * 1000;
-    const existing = freeWindows.get(deviceId);
-    if (existing && now - existing.startedAt < freeWindowMs) {
-      if (existing.count >= 1) {
-        const retryAfterSeconds = Math.max(1, Math.ceil((freeWindowMs - (now - existing.startedAt)) / 1000));
-        return { allowed: false, retryAfterSeconds, reason: 'Free generation limit reached.' };
-      }
-    }
-    return { allowed: true };
+// ---------------------------------------------------------------------------
+// Shared helpers
+// ---------------------------------------------------------------------------
+
+function hourWindow(now: number): number {
+  return Math.floor(now / 3_600_000);
+}
+
+function limitForAuthType(authType: AuthType): number {
+  if (authType === 'free') return 1;
+  if (authType === 'credits') return 10;
+  return 30; // byok
+}
+
+// ---------------------------------------------------------------------------
+// KV-backed rate limiting
+// ---------------------------------------------------------------------------
+
+function kvKey(authType: AuthType, deviceId: string, window: number, ip?: string): string {
+  if (authType === 'free' && ip) {
+    return `rl:free:${deviceId}:${ip}:${window}`;
   }
+  return `rl:${authType}:${deviceId}:${window}`;
+}
 
-  const key = keyFor(deviceId, authType);
-  const limit = authType === 'credits' ? 10 : 30;
-  const windowSizeMs = 60 * 60 * 1000;
+async function kvCheck(
+  kv: KVNamespace,
+  authType: AuthType,
+  deviceId: string,
+  now: number,
+  ip?: string,
+): Promise<{ allowed: boolean; retryAfterSeconds?: number; reason?: string }> {
+  const window = hourWindow(now);
+  const key = kvKey(authType, deviceId, window, ip);
+  const limit = limitForAuthType(authType);
 
-  const existing = windows.get(key);
-  if (!existing || now - existing.startedAt >= windowSizeMs) {
-    windows.set(key, { startedAt: now, count: 0 });
-    return { allowed: true };
-  }
+  const raw = await kv.get(key);
+  const count = raw ? Number(raw) : 0;
 
-  if (existing.count >= limit) {
-    const retryAfterSeconds = Math.max(1, Math.ceil((windowSizeMs - (now - existing.startedAt)) / 1000));
-    return {
-      allowed: false,
-      retryAfterSeconds,
-      reason: 'Hourly rate limit exceeded.',
-    };
+  if (count >= limit) {
+    const windowStart = window * 3_600_000;
+    const retryAfterSeconds = Math.max(1, Math.ceil((windowStart + 3_600_000 - now) / 1000));
+    const reason = authType === 'free'
+      ? 'Free generation limit reached.'
+      : 'Hourly rate limit exceeded.';
+    return { allowed: false, retryAfterSeconds, reason };
   }
 
   return { allowed: true };
 }
 
-export function recordUsage(deviceId: string, authType: AuthType, now = Date.now()) {
-  if (authType === 'free') {
-    const freeWindowMs = 60 * 60 * 1000;
-    const existing = freeWindows.get(deviceId);
-    if (!existing || now - existing.startedAt >= freeWindowMs) {
-      freeWindows.set(deviceId, { startedAt: now, count: 1 });
-    } else {
-      existing.count += 1;
-      freeWindows.set(deviceId, existing);
-    }
-    return;
+async function kvRecord(
+  kv: KVNamespace,
+  authType: AuthType,
+  deviceId: string,
+  now: number,
+  ip?: string,
+): Promise<void> {
+  const window = hourWindow(now);
+  const key = kvKey(authType, deviceId, window, ip);
+
+  const raw = await kv.get(key);
+  const count = raw ? Number(raw) : 0;
+
+  // TTL of 2 hours: the current window plus one extra hour for clock skew safety
+  await kv.put(key, String(count + 1), { expirationTtl: 7200 });
+}
+
+// ---------------------------------------------------------------------------
+// In-memory fallback (same logic, Map-based)
+// ---------------------------------------------------------------------------
+
+function memoryCheck(
+  authType: AuthType,
+  deviceId: string,
+  now: number,
+  ip?: string,
+): { allowed: boolean; retryAfterSeconds?: number; reason?: string } {
+  const window = hourWindow(now);
+  const key = kvKey(authType, deviceId, window, ip);
+  const limit = limitForAuthType(authType);
+
+  const existing = memoryWindows.get(key);
+  if (!existing || existing.startedAt !== window) {
+    return { allowed: true };
   }
 
-  const key = keyFor(deviceId, authType);
-  const existing = windows.get(key);
-  if (!existing || now - existing.startedAt >= 60 * 60 * 1000) {
-    windows.set(key, { startedAt: now, count: 1 });
+  if (existing.count >= limit) {
+    const windowStart = window * 3_600_000;
+    const retryAfterSeconds = Math.max(1, Math.ceil((windowStart + 3_600_000 - now) / 1000));
+    const reason = authType === 'free'
+      ? 'Free generation limit reached.'
+      : 'Hourly rate limit exceeded.';
+    return { allowed: false, retryAfterSeconds, reason };
+  }
+
+  return { allowed: true };
+}
+
+function memoryRecord(authType: AuthType, deviceId: string, now: number, ip?: string): void {
+  const window = hourWindow(now);
+  const key = kvKey(authType, deviceId, window, ip);
+
+  const existing = memoryWindows.get(key);
+  if (!existing || existing.startedAt !== window) {
+    memoryWindows.set(key, { startedAt: window, count: 1 });
     return;
   }
 
   existing.count += 1;
-  windows.set(key, existing);
+  memoryWindows.set(key, existing);
 }
+
+// ---------------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------------
+
+export async function checkRateLimit(
+  deviceId: string,
+  authType: AuthType,
+  kv: KVNamespace | undefined,
+  ip?: string,
+  now = Date.now(),
+): Promise<{ allowed: boolean; retryAfterSeconds?: number; reason?: string }> {
+  if (kv) {
+    return kvCheck(kv, authType, deviceId, now, ip);
+  }
+  warnKVFallback();
+  return memoryCheck(authType, deviceId, now, ip);
+}
+
+export async function recordUsage(
+  deviceId: string,
+  authType: AuthType,
+  kv: KVNamespace | undefined,
+  ip?: string,
+  now = Date.now(),
+): Promise<void> {
+  if (kv) {
+    return kvRecord(kv, authType, deviceId, now, ip);
+  }
+  warnKVFallback();
+  memoryRecord(authType, deviceId, now, ip);
+}
+
+// Concurrency tracking stays in-memory — it's per-isolate by design
+// (best-effort guard against double-clicks, not a security boundary).
 
 export function enterActiveRequest(deviceId: string): boolean {
   const current = activeRequests.get(deviceId) ?? 0;
