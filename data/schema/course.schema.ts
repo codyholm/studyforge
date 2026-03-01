@@ -39,7 +39,7 @@ const CompetencySchema = z.object({
 export const FlashcardConfigSchema = z.object({
   frontField: nonEmptyString,
   backFields: z.array(nonEmptyString).min(1),
-  labelPrefix: nonEmptyString.optional(),
+  labelPrefix: nonEmptyString,
 });
 
 const OverviewSectionSchema = z.object({
@@ -124,9 +124,9 @@ const CodeLabSectionSchema = z.object({
       scenario: nonEmptyString,
       sampleIO: nonEmptyString.optional(),
       keyCode: nonEmptyString,
-      gotchas: z.array(nonEmptyString).optional(),
+      gotchas: z.array(nonEmptyString),
       hints: z.array(nonEmptyString).optional(),
-      fullSolution: nonEmptyString.optional(),
+      fullSolution: nonEmptyString,
       competency: nonEmptyString.optional(),
     })),
   }),
@@ -143,11 +143,11 @@ const DeepDiveSectionSchema = z.object({
       title: nonEmptyString,
       type: nonEmptyString.optional(),
       skill: nonEmptyString.optional(),
-      summary: nonEmptyString.optional(),
+      summary: nonEmptyString,
       correctAnswer: nonEmptyString.optional(),
       responses: z.array(z.object({
         label: nonEmptyString,
-        verdict: nonEmptyString,
+        verdict: z.enum(['correct', 'partially-correct', 'incorrect', 'best', 'acceptable', 'buggy']),
         explanation: nonEmptyString,
         code: nonEmptyString.optional(),
         issues: z.array(nonEmptyString).optional(),
@@ -163,7 +163,7 @@ const ChecklistSectionSchema = z.object({
   title: nonEmptyString,
   description: nonEmptyString.optional(),
   data: z.object({
-    ordered: z.boolean().optional(),
+    ordered: z.boolean(),
     items: z.array(z.object({
       text: nonEmptyString,
       detail: nonEmptyString.optional(),
@@ -188,7 +188,7 @@ const ComparisonSectionSchema = z.object({
   flashcardConfig: FlashcardConfigSchema.optional(),
 });
 
-const SectionSchema = z.discriminatedUnion('type', [
+const KnownSectionSchema = z.discriminatedUnion('type', [
   OverviewSectionSchema,
   ReferenceCardsSectionSchema,
   ReferenceTableSectionSchema,
@@ -199,10 +199,22 @@ const SectionSchema = z.discriminatedUnion('type', [
   ComparisonSectionSchema,
 ]);
 
+// Unknown section types pass through for forward compatibility —
+// older apps render a fallback for newer schema section types.
+const UnknownSectionSchema = z.object({
+  type: nonEmptyString,
+  title: nonEmptyString.optional(),
+  description: nonEmptyString.optional(),
+  data: z.record(z.string(), z.unknown()).optional(),
+  flashcardConfig: FlashcardConfigSchema.optional(),
+}).passthrough();
+
+const SectionSchema = z.union([KnownSectionSchema, UnknownSectionSchema]);
+
 const TabSchema = z.object({
   id: nonEmptyString,
   label: nonEmptyString,
-  icon: nonEmptyString.optional(),
+  icon: nonEmptyString,
   sections: z.array(SectionSchema).min(1),
 });
 
@@ -218,20 +230,20 @@ const QuizQuestionSchema = z.object({
 
 const QuizBankSchema = z.object({
   questions: z.array(QuizQuestionSchema).min(10),
-  mode: z.enum(['multiple-choice', 'true-false', 'scenario']).optional(),
   defaultTimeMinutes: z.number().int().positive().optional(),
   competencyFilters: z.array(nonEmptyString).optional(),
 });
 
 const FlashcardDeckSchema = z.object({
   groups: z.array(z.object({
-    id: nonEmptyString.optional(),
-    label: nonEmptyString.optional(),
+    id: nonEmptyString,
+    label: nonEmptyString,
+    color: nonEmptyString.optional(),
     cards: z.array(z.object({
       front: nonEmptyString,
       back: nonEmptyString,
       sourceSectionTitle: nonEmptyString.optional(),
-    })).optional(),
+    })),
   })),
 });
 
@@ -240,7 +252,7 @@ const SourceSchema = z.object({
   url: nonEmptyString.optional(),
   accessedAt: nonEmptyString.optional(),
   usedIn: z.array(nonEmptyString).optional(),
-  reliability: z.enum(['primary', 'secondary', 'tertiary', 'supplementary']).optional(),
+  reliability: z.enum(['primary', 'secondary', 'supplementary']).optional(),
 });
 
 const NavConfigSchema = z.object({
