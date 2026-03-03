@@ -21,8 +21,10 @@ export interface ProxyCompletionRequest {
     maxTokens?: number;
     temperature?: number;
     responseFormat?: 'text' | 'json';
+    tools?: string[];
   };
   stream?: boolean;
+  structured?: boolean;
 }
 
 export interface ProxyCompletionResponse {
@@ -32,6 +34,7 @@ export interface ProxyCompletionResponse {
     outputTokens: number;
   };
   finishReason?: string;
+  sources?: Array<{ url: string; title?: string }>;
 }
 
 export interface ProxyEnv {
@@ -45,6 +48,7 @@ export interface ProxyEnv {
   OPENAI_BASE_URL?: string;
   PROXY_DISABLE_STREAMING?: string;
   PROXY_DISABLE_RESEARCH?: string;
+  TRANSPORT_OVERRIDE?: string;
   APP_SECRET?: string;
   RATE_LIMIT?: KVNamespace;
 }

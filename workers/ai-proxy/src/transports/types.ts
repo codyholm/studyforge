@@ -1,0 +1,46 @@
+import type { ZodSchema } from 'zod';
+
+export interface TransportMessage {
+  role: 'system' | 'user' | 'assistant' | 'tool';
+  content: string;
+}
+
+export interface TransportUsage {
+  inputTokens: number;
+  outputTokens: number;
+}
+
+export interface TransportRequest {
+  providerId: string;
+  apiKey: string;
+  modelId: string;
+  baseURL: string;
+  system?: string;
+  messages: TransportMessage[];
+  maxTokens?: number;
+  temperature?: number;
+  responseFormat?: 'text' | 'json';
+  tools?: string[];
+}
+
+export interface TransportResult {
+  content: string;
+  usage: TransportUsage;
+  finishReason?: string;
+  sources?: Array<{ url: string; title?: string }>;
+  raw?: unknown;
+}
+
+export interface StreamChunk {
+  done: boolean;
+  delta: string;
+  usage?: TransportUsage;
+  finishReason?: string;
+}
+
+export interface Transport {
+  readonly name: string;
+  complete(request: TransportRequest): Promise<TransportResult>;
+  stream(request: TransportRequest): AsyncGenerator<StreamChunk>;
+  generateStructured?<T>(request: TransportRequest, schema: ZodSchema<T>): Promise<TransportResult>;
+}

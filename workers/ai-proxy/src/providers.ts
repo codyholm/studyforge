@@ -1,7 +1,7 @@
 import type { AuthType, ProxyEnv } from './types.js';
 import { normalizeBaseURL } from './env.js';
 
-interface ProviderRoute {
+export interface ProviderRoute {
   providerId: string;
   baseURL: string;
   apiKey: string;

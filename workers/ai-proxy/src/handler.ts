@@ -1,5 +1,9 @@
 import { checkRateLimit, enterActiveRequest, leaveActiveRequest, recordUsage } from './rate-limit.js';
 import { resolveProviderRoute } from './providers.js';
+import { VercelAITransport } from './transports/vercel-ai.js';
+import { FetchTransport } from './transports/fetch.js';
+import { CourseSchemaSchema } from './schema/course.schema.js';
+import type { Transport, TransportRequest } from './transports/types.js';
 import type {
   AuthType,
   ProxyCompletionRequest,
@@ -14,9 +18,13 @@ interface IdempotencyEntry {
   response?: ProxyCompletionResponse;
 }
 
+// Per-isolate on Cloudflare Workers — not shared across isolates.
 const idempotencyStore = new Map<string, IdempotencyEntry>();
 const IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_BODY_CHARS = 100_000;
+
+const vercelAI = new VercelAITransport();
+const fetchFallback = new FetchTransport();
 
 const CORS_HEADERS: Record<string, string> = {
   'Access-Control-Allow-Origin': '*',
@@ -78,62 +86,29 @@ function normalizePayload(value: unknown): ProxyCompletionRequest | null {
   return payload as ProxyCompletionRequest;
 }
 
-function mapOpenAIResponse(payload: Record<string, unknown>): ProxyCompletionResponse {
-  const choices = (payload.choices as Array<Record<string, unknown>> | undefined) ?? [];
-  const firstChoice = choices[0] ?? {};
-  const message = (firstChoice.message as Record<string, unknown> | undefined) ?? {};
-  const usage = (payload.usage as Record<string, unknown> | undefined) ?? {};
-
-  return {
-    content: (message.content as string | undefined) ?? '',
-    usage: {
-      inputTokens: Number(usage.prompt_tokens ?? 0),
-      outputTokens: Number(usage.completion_tokens ?? 0),
-    },
-    finishReason: (firstChoice.finish_reason as string | undefined) ?? 'stop',
-  };
-}
-
-function mapAnthropicResponse(payload: Record<string, unknown>): ProxyCompletionResponse {
-  const contentBlocks = (payload.content as Array<Record<string, unknown>> | undefined) ?? [];
-  const usage = (payload.usage as Record<string, unknown> | undefined) ?? {};
-
-  const content = contentBlocks
-    .filter((block) => block.type === 'text' && typeof block.text === 'string')
-    .map((block) => String(block.text))
-    .join('');
-
-  return {
-    content,
-    usage: {
-      inputTokens: Number(usage.input_tokens ?? 0),
-      outputTokens: Number(usage.output_tokens ?? 0),
-    },
-    finishReason: (payload.stop_reason as string | undefined) ?? 'stop',
-  };
-}
-
-function toAnthropicMessages(messages: ProxyCompletionRequest['request']['messages']) {
-  return messages.map((message) => ({
-    role: message.role === 'assistant' ? 'assistant' : 'user',
-    content: message.content,
-  }));
-}
-
-function toSSEPayload(responsePayload: ProxyCompletionResponse): string {
-  const chunks: string[] = [];
-  if (responsePayload.content) {
-    chunks.push(`data: ${JSON.stringify({ done: false, delta: responsePayload.content })}\n\n`);
+function selectTransport(env: ProxyEnv): Transport {
+  if (env.TRANSPORT_OVERRIDE === 'fetch') {
+    return fetchFallback;
   }
-  chunks.push(
-    `data: ${JSON.stringify({
-      done: true,
-      delta: '',
-      usage: responsePayload.usage,
-      finishReason: responsePayload.finishReason,
-    })}\n\n`,
-  );
-  return chunks.join('');
+  return vercelAI;
+}
+
+function toTransportRequest(
+  payload: ProxyCompletionRequest,
+  providerRoute: { providerId: string; baseURL: string; apiKey: string },
+): TransportRequest {
+  return {
+    providerId: providerRoute.providerId,
+    apiKey: providerRoute.apiKey,
+    modelId: payload.modelId,
+    baseURL: providerRoute.baseURL,
+    system: payload.request.system,
+    messages: payload.request.messages,
+    maxTokens: payload.request.maxTokens,
+    temperature: payload.request.temperature,
+    responseFormat: payload.request.responseFormat,
+    tools: payload.request.tools,
+  };
 }
 
 export async function handleProxyRequest(request: Request, env: ProxyEnv): Promise<Response> {
@@ -266,110 +241,96 @@ export async function handleProxyRequest(request: Request, env: ProxyEnv): Promi
     });
   }
 
+  let streamingResponse = false;
+
   try {
     const providerRoute = resolveProviderRoute(payload.providerId, authType, byokKey, env);
-    const isAnthropic = providerRoute.providerId === 'anthropic';
+    const transport = selectTransport(env);
+    const transportReq = toTransportRequest(payload, providerRoute);
 
-    if (isAnthropic) {
-      const upstreamResponse = await fetch(`${providerRoute.baseURL}/v1/messages`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-api-key': providerRoute.apiKey,
-          'anthropic-version': '2023-06-01',
+    let responsePayload: ProxyCompletionResponse;
+
+    if (payload.structured && transport.generateStructured) {
+      // Structured output — use generateObject() via transport
+      const result = await transport.generateStructured(transportReq, CourseSchemaSchema);
+      responsePayload = {
+        content: result.content,
+        usage: result.usage,
+        finishReason: result.finishReason,
+        sources: result.sources,
+      };
+    } else if (payload.stream) {
+      // Streaming — convert transport stream to SSE format.
+      // Keep idempotency inProgress=true and active-request held until
+      // the stream finishes, so concurrent requests get 202 / rejected.
+      await recordUsage(deviceId, authType, env.RATE_LIMIT, clientIp);
+
+      const stream = transport.stream(transportReq);
+      const encoder = new TextEncoder();
+
+      const cleanupStream = () => {
+        if (idempotencyKey) {
+          idempotencyStore.set(idempotencyKey, {
+            hash: bodyHash,
+            expiresAt: now + IDEMPOTENCY_TTL_MS,
+            inProgress: false,
+          });
+        }
+        leaveActiveRequest(deviceId);
+      };
+
+      const readableStream = new ReadableStream({
+        async pull(controller) {
+          try {
+            const { value, done } = await stream.next();
+            if (done) {
+              cleanupStream();
+              controller.close();
+              return;
+            }
+            const sseData = `data: ${JSON.stringify({
+              done: value.done,
+              delta: value.delta,
+              ...(value.usage ? { usage: value.usage } : {}),
+              ...(value.finishReason ? { finishReason: value.finishReason } : {}),
+            })}\n\n`;
+            controller.enqueue(encoder.encode(sseData));
+            if (value.done) {
+              cleanupStream();
+              controller.close();
+            }
+          } catch (err) {
+            cleanupStream();
+            controller.error(err);
+          }
         },
-        body: JSON.stringify({
-          model: payload.modelId,
-          system: payload.request.system,
-          messages: toAnthropicMessages(payload.request.messages),
-          max_tokens: payload.request.maxTokens ?? 4096,
-          temperature: payload.request.temperature,
-          stream: false,
+        cancel() {
+          cleanupStream();
+        },
+      });
+
+      // The stream manages its own cleanup via cleanupStream().
+      // Signal the finally block to skip leaveActiveRequest.
+      streamingResponse = true;
+      return new Response(readableStream, {
+        status: 200,
+        headers: withCors({
+          'Content-Type': 'text/event-stream',
+          'Cache-Control': 'no-cache',
+          Connection: 'keep-alive',
         }),
       });
-
-      if (!upstreamResponse.ok) {
-        const errorText = await upstreamResponse.text();
-        throw new Error(`Upstream error (${upstreamResponse.status}): ${errorText || upstreamResponse.statusText}`);
-      }
-
-      const raw = (await upstreamResponse.json()) as Record<string, unknown>;
-      const responsePayload = mapAnthropicResponse(raw);
-      await recordUsage(deviceId, authType, env.RATE_LIMIT, clientIp);
-
-      if (idempotencyKey) {
-        idempotencyStore.set(idempotencyKey, {
-          hash: bodyHash,
-          expiresAt: now + IDEMPOTENCY_TTL_MS,
-          inProgress: false,
-          response: responsePayload,
-        });
-      }
-
-      if (payload.stream) {
-        return new Response(toSSEPayload(responsePayload), {
-          status: 200,
-          headers: withCors({
-            'Content-Type': 'text/event-stream',
-            'Cache-Control': 'no-cache',
-            Connection: 'keep-alive',
-          }),
-        });
-      }
-
-      return json(200, responsePayload);
+    } else {
+      // Standard completion
+      const result = await transport.complete(transportReq);
+      responsePayload = {
+        content: result.content,
+        usage: result.usage,
+        finishReason: result.finishReason,
+        sources: result.sources,
+      };
     }
 
-    const messages = payload.request.system
-      ? [{ role: 'system', content: payload.request.system }, ...payload.request.messages]
-      : payload.request.messages;
-
-    const upstreamResponse = await fetch(`${providerRoute.baseURL}/chat/completions`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${providerRoute.apiKey}`,
-      },
-      body: JSON.stringify({
-        model: payload.modelId,
-        messages,
-        max_tokens: payload.request.maxTokens,
-        temperature: payload.request.temperature,
-        response_format: payload.request.responseFormat === 'json' ? { type: 'json_object' } : undefined,
-        stream: Boolean(payload.stream),
-      }),
-    });
-
-    if (!upstreamResponse.ok) {
-      const errorText = await upstreamResponse.text();
-      throw new Error(`Upstream error (${upstreamResponse.status}): ${errorText || upstreamResponse.statusText}`);
-    }
-
-    if (payload.stream) {
-      await recordUsage(deviceId, authType, env.RATE_LIMIT, clientIp);
-
-      if (idempotencyKey) {
-        idempotencyStore.set(idempotencyKey, {
-          hash: bodyHash,
-          expiresAt: now + IDEMPOTENCY_TTL_MS,
-          inProgress: false,
-        });
-      }
-
-      const streamHeaders = withCors({
-        'Content-Type': upstreamResponse.headers.get('content-type') ?? 'text/event-stream',
-        'Cache-Control': 'no-cache',
-        Connection: 'keep-alive',
-      });
-
-      return new Response(upstreamResponse.body, {
-        status: 200,
-        headers: streamHeaders,
-      });
-    }
-
-    const raw = (await upstreamResponse.json()) as Record<string, unknown>;
-    const responsePayload = mapOpenAIResponse(raw);
     await recordUsage(deviceId, authType, env.RATE_LIMIT, clientIp);
 
     if (idempotencyKey) {
@@ -394,9 +355,11 @@ export async function handleProxyRequest(request: Request, env: ProxyEnv): Promi
     const message = error instanceof Error ? error.message : String(error);
     return json(500, {
       error: 'Proxy request failed',
-      details: message,
+      details: message.slice(0, 200),
     });
   } finally {
-    leaveActiveRequest(deviceId);
+    if (!streamingResponse) {
+      leaveActiveRequest(deviceId);
+    }
   }
 }
