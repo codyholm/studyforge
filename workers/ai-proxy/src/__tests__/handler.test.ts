@@ -7,7 +7,10 @@
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { Buffer } from 'node:buffer';
+import { strToU8, zipSync } from 'fflate';
 import { handleProxyRequest } from '../handler.js';
+import * as rateLimit from '../rate-limit.js';
 import type { ProxyEnv } from '../types.js';
 
 // Mock transports and rate limiting
@@ -95,6 +98,14 @@ function createRequest(options: {
   });
 }
 
+function createDocxBase64(documentXml: string): string {
+  const archive = zipSync({
+    'word/document.xml': strToU8(documentXml),
+  });
+
+  return Buffer.from(archive).toString('base64');
+}
+
 const defaultEnv: ProxyEnv = {
   ANTHROPIC_KEY: 'proxy-key',
   GOOGLE_KEY: 'proxy-key',
@@ -105,6 +116,8 @@ const defaultEnv: ProxyEnv = {
 describe('handleProxyRequest', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.mocked(rateLimit.checkRateLimit).mockResolvedValue({ allowed: true });
+    vi.mocked(rateLimit.enterActiveRequest).mockReturnValue(true);
   });
 
   // -----------------------------------------------------------------------
@@ -200,6 +213,152 @@ describe('handleProxyRequest', () => {
       const req = createRequest();
       const res = await handleProxyRequest(req, defaultEnv);
       expect(res.status).toBe(200);
+    });
+  });
+
+  // -----------------------------------------------------------------------
+  // Utility endpoints
+  // -----------------------------------------------------------------------
+  describe('utility endpoints', () => {
+    it('requires APP_SECRET on /v1/scrape when configured', async () => {
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+        new Response('<html><body>Hello</body></html>', { status: 200 }),
+      );
+      const req = createRequest({
+        path: '/v1/scrape',
+        body: { url: 'https://example.com' },
+      });
+
+      const res = await handleProxyRequest(req, { ...defaultEnv, APP_SECRET: 'secret123' });
+
+      expect(res.status).toBe(401);
+      expect(fetchSpy).not.toHaveBeenCalled();
+    });
+
+    it('requires device headers on /v1/scrape', async () => {
+      const req = new Request('http://localhost:8787/v1/scrape', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Auth-Type': 'free',
+        },
+        body: JSON.stringify({ url: 'https://example.com' }),
+      });
+
+      const res = await handleProxyRequest(req, defaultEnv);
+
+      expect(res.status).toBe(400);
+      await expect(res.json()).resolves.toMatchObject({ error: 'Missing X-Device-ID header' });
+    });
+
+    it('requires a valid auth type on /v1/parse', async () => {
+      const req = createRequest({
+        path: '/v1/parse',
+        headers: { 'X-Auth-Type': 'invalid' },
+        body: {
+          content: Buffer.from('(Hello world)').toString('base64'),
+          mimeType: 'application/pdf',
+        },
+      });
+
+      const res = await handleProxyRequest(req, defaultEnv);
+
+      expect(res.status).toBe(400);
+      await expect(res.json()).resolves.toMatchObject({ error: 'Invalid or missing X-Auth-Type header' });
+    });
+
+    it('applies rate limiting to /v1/scrape before fetching', async () => {
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+        new Response('<html><body>Hello</body></html>', { status: 200 }),
+      );
+      vi.mocked(rateLimit.checkRateLimit).mockResolvedValueOnce({
+        allowed: false,
+        reason: 'Hourly rate limit exceeded.',
+        retryAfterSeconds: 42,
+      });
+
+      const req = createRequest({
+        path: '/v1/scrape',
+        body: { url: 'https://example.com' },
+      });
+
+      const res = await handleProxyRequest(req, defaultEnv);
+
+      expect(res.status).toBe(429);
+      expect(res.headers.get('Retry-After')).toBe('42');
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(rateLimit.recordUsage).not.toHaveBeenCalled();
+    });
+
+    it('records usage for successful /v1/scrape requests', async () => {
+      vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+        new Response('<html><title>Example &amp; Title</title><body>Hello <b>world</b></body></html>', {
+          status: 200,
+        }),
+      );
+      const req = createRequest({
+        path: '/v1/scrape',
+        body: { url: 'https://example.com' },
+      });
+
+      const res = await handleProxyRequest(req, defaultEnv);
+      const body = await res.json() as Record<string, string>;
+
+      expect(res.status).toBe(200);
+      expect(body.title).toBe('Example & Title');
+      expect(body.text).toContain('Hello world');
+      expect(rateLimit.checkRateLimit).toHaveBeenCalledWith('test-device', 'byok', undefined, undefined);
+      expect(rateLimit.recordUsage).toHaveBeenCalledWith('test-device', 'byok', undefined, undefined);
+    });
+
+    it('returns 413 when scraped content exceeds 2 MB', async () => {
+      vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+        new Response('tiny body', {
+          status: 200,
+          headers: {
+            'content-length': String((2 * 1024 * 1024) + 1),
+          },
+        }),
+      );
+      const req = createRequest({
+        path: '/v1/scrape',
+        body: { url: 'https://example.com' },
+      });
+
+      const res = await handleProxyRequest(req, defaultEnv);
+
+      expect(res.status).toBe(413);
+      await expect(res.json()).resolves.toMatchObject({ error: 'Fetched content too large' });
+      expect(rateLimit.recordUsage).not.toHaveBeenCalled();
+    });
+
+    it('records usage for successful /v1/parse requests and extracts DOCX text from a ZIP', async () => {
+      const docxBase64 = createDocxBase64(
+        [
+          '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
+          '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">',
+          '<w:body>',
+          '<w:p><w:r><w:t>Hello</w:t></w:r><w:r><w:t xml:space="preserve"> world</w:t></w:r></w:p>',
+          '<w:p><w:r><w:t>Next</w:t></w:r><w:r><w:tab/></w:r><w:r><w:t>line &amp; more</w:t></w:r></w:p>',
+          '</w:body>',
+          '</w:document>',
+        ].join(''),
+      );
+      const req = createRequest({
+        path: '/v1/parse',
+        headers: { Authorization: 'Bearer secret123' },
+        body: {
+          content: docxBase64,
+          mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        },
+      });
+
+      const res = await handleProxyRequest(req, { ...defaultEnv, APP_SECRET: 'secret123' });
+      const body = await res.json() as Record<string, string>;
+
+      expect(res.status).toBe(200);
+      expect(body.text).toBe('Hello world\nNext\tline & more');
+      expect(rateLimit.recordUsage).toHaveBeenCalledWith('test-device', 'byok', undefined, undefined);
     });
   });
 

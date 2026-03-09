@@ -1,4 +1,11 @@
-import { generateText, streamText, generateObject, zodSchema, type LanguageModelUsage } from 'ai';
+import {
+  generateText,
+  streamText,
+  generateObject,
+  zodSchema,
+  type LanguageModelUsage,
+  type ToolSet,
+} from 'ai';
 import { createAnthropic } from '@ai-sdk/anthropic';
 import { createGoogleGenerativeAI } from '@ai-sdk/google';
 import { createOpenAI } from '@ai-sdk/openai';
@@ -52,7 +59,7 @@ function buildWebSearchTools(
   providerId: string,
   apiKey: string,
   wantsWebSearch: boolean,
-): Record<string, unknown> | undefined {
+): ToolSet | undefined {
   if (!wantsWebSearch) return undefined;
 
   switch (providerId) {

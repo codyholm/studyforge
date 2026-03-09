@@ -1,4 +1,5 @@
 import { checkRateLimit, enterActiveRequest, leaveActiveRequest, recordUsage } from './rate-limit.js';
+import { strFromU8, unzipSync } from 'fflate';
 import { resolveProviderRoute } from './providers.js';
 import { VercelAITransport } from './transports/vercel-ai.js';
 import { FetchTransport } from './transports/fetch.js';
@@ -22,6 +23,8 @@ interface IdempotencyEntry {
 const idempotencyStore = new Map<string, IdempotencyEntry>();
 const IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_BODY_CHARS = 100_000;
+const MAX_BASE64_CHARS = 14_000_000;
+const MAX_FETCHED_RESPONSE_BYTES = 2 * 1024 * 1024;
 
 const vercelAI = new VercelAITransport();
 const fetchFallback = new FetchTransport();
@@ -49,8 +52,25 @@ function hashBody(text: string): string {
   return String(hash >>> 0);
 }
 
+function decodeXmlEntities(value: string): string {
+  return value
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'");
+}
+
 function isAuthType(value: string | null): value is AuthType {
   return value === 'free' || value === 'credits' || value === 'byok';
+}
+
+interface RequestContext {
+  deviceId: string;
+  authType: AuthType;
+  clientIp?: string;
+  byokKey: string | null;
+  requestId?: string;
 }
 
 function withCors(headers?: HeadersInit): Headers {
@@ -111,6 +131,306 @@ function toTransportRequest(
   };
 }
 
+function isPrivateHost(hostname: string): boolean {
+  // Block common private/reserved ranges and localhost
+  if (hostname === 'localhost' || hostname === '[::1]') return true;
+  if (hostname.endsWith('.local') || hostname.endsWith('.internal')) return true;
+  const parts = hostname.split('.');
+  if (parts.length === 4 && parts.every((p) => /^\d+$/.test(p))) {
+    const [a, b] = parts.map(Number);
+    if (a === 10) return true;                           // 10.0.0.0/8
+    if (a === 172 && b >= 16 && b <= 31) return true;    // 172.16.0.0/12
+    if (a === 192 && b === 168) return true;              // 192.168.0.0/16
+    if (a === 127) return true;                           // 127.0.0.0/8
+    if (a === 169 && b === 254) return true;              // link-local
+    if (a === 0) return true;                             // 0.0.0.0/8
+  }
+  return false;
+}
+
+function authenticateAppRequest(request: Request, env: ProxyEnv): Response | null {
+  const appSecret = env.APP_SECRET;
+  if (!appSecret) {
+    return null;
+  }
+
+  const authHeader = request.headers.get('Authorization');
+  const token = authHeader?.startsWith('Bearer ') ? authHeader.slice(7) : null;
+  if (token !== appSecret) {
+    return json(401, { error: 'Unauthorized' });
+  }
+
+  return null;
+}
+
+function getClientIp(request: Request): string | undefined {
+  return request.headers.get('cf-connecting-ip')
+    ?? request.headers.get('x-forwarded-for')?.split(',')[0]?.trim()
+    ?? undefined;
+}
+
+function getRequestContext(request: Request): RequestContext | Response {
+  const deviceId = request.headers.get('x-device-id')?.trim();
+  const authTypeHeader = request.headers.get('x-auth-type');
+
+  if (!deviceId) {
+    return json(400, { error: 'Missing X-Device-ID header' });
+  }
+
+  if (!isAuthType(authTypeHeader)) {
+    return json(400, { error: 'Invalid or missing X-Auth-Type header' });
+  }
+
+  return {
+    deviceId,
+    authType: authTypeHeader,
+    clientIp: getClientIp(request),
+    byokKey: request.headers.get('x-byok-key'),
+    requestId: request.headers.get('x-request-id')?.trim() || undefined,
+  };
+}
+
+async function enforceRequestAccess(request: Request, env: ProxyEnv): Promise<RequestContext | Response> {
+  const authError = authenticateAppRequest(request, env);
+  if (authError) {
+    return authError;
+  }
+
+  const context = getRequestContext(request);
+  if (context instanceof Response) {
+    return context;
+  }
+
+  const rateCheck = await checkRateLimit(context.deviceId, context.authType, env.RATE_LIMIT, context.clientIp);
+  if (!rateCheck.allowed) {
+    return json(
+      429,
+      {
+        error: 'Rate limited',
+        details: rateCheck.reason,
+      },
+      rateCheck.retryAfterSeconds ? { 'Retry-After': String(rateCheck.retryAfterSeconds) } : undefined,
+    );
+  }
+
+  return context;
+}
+
+async function recordRequestUsage(context: RequestContext, env: ProxyEnv): Promise<void> {
+  await recordUsage(context.deviceId, context.authType, env.RATE_LIMIT, context.clientIp);
+}
+
+async function readResponseTextWithLimit(fetchResponse: Response, maxBytes: number): Promise<string | Response> {
+  const contentLengthHeader = fetchResponse.headers.get('content-length');
+  if (contentLengthHeader) {
+    const contentLength = Number.parseInt(contentLengthHeader, 10);
+    if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+      return json(413, { error: 'Fetched content too large' });
+    }
+  }
+
+  if (!fetchResponse.body) {
+    const bytes = new Uint8Array(await fetchResponse.arrayBuffer());
+    if (bytes.byteLength > maxBytes) {
+      return json(413, { error: 'Fetched content too large' });
+    }
+
+    return new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+  }
+
+  const reader = fetchResponse.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) {
+      break;
+    }
+
+    if (!value) {
+      continue;
+    }
+
+    totalBytes += value.byteLength;
+    if (totalBytes > maxBytes) {
+      await reader.cancel();
+      return json(413, { error: 'Fetched content too large' });
+    }
+
+    chunks.push(value);
+  }
+
+  const bytes = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+
+  return new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+}
+
+function extractDocxText(bytes: Uint8Array): string {
+  const files = unzipSync(bytes);
+  const documentXml = files['word/document.xml'];
+
+  if (!documentXml) {
+    throw new Error('DOCX missing word/document.xml');
+  }
+
+  const xml = strFromU8(documentXml);
+  const parts: string[] = [];
+  const tokenPattern = /<w:t\b[^>]*>([\s\S]*?)<\/w:t>|<w:(?:tab)\b[^>]*\/>|<w:(?:br|cr)\b[^>]*\/>|<\/w:p>/g;
+
+  for (const match of xml.matchAll(tokenPattern)) {
+    if (match[1] !== undefined) {
+      parts.push(decodeXmlEntities(match[1]));
+      continue;
+    }
+
+    if (match[0] === '</w:p>') {
+      parts.push('\n');
+      continue;
+    }
+
+    if (match[0].startsWith('<w:tab')) {
+      parts.push('\t');
+      continue;
+    }
+
+    parts.push('\n');
+  }
+
+  return parts
+    .join('')
+    .replace(/[^\S\n\t]+/g, ' ')
+    .replace(/ *\n */g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+async function handleScrape(request: Request): Promise<Response> {
+  let body: unknown;
+  try {
+    body = await request.json();
+  } catch {
+    return json(400, { error: 'Body must be valid JSON' });
+  }
+
+  if (!body || typeof body !== 'object' || typeof (body as Record<string, unknown>).url !== 'string') {
+    return json(400, { error: 'Missing or invalid "url" field' });
+  }
+
+  const rawUrl = (body as Record<string, unknown>).url as string;
+
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return json(400, { error: 'Invalid URL format' });
+  }
+
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return json(400, { error: 'Only HTTP and HTTPS URLs are allowed' });
+  }
+
+  if (isPrivateHost(parsed.hostname)) {
+    return json(400, { error: 'URLs pointing to private/internal networks are not allowed' });
+  }
+
+  let fetchResponse: Response;
+  try {
+    fetchResponse = await fetch(parsed.href, {
+      headers: { 'User-Agent': 'StudyForge/1.0 (+https://studyforge.app)' },
+    });
+  } catch (err) {
+    console.error('[scrape] fetch error:', err);
+    return json(502, { error: 'Failed to fetch URL' });
+  }
+
+  if (!fetchResponse.ok) {
+    return json(502, { error: `URL returned HTTP ${fetchResponse.status}` });
+  }
+
+  const html = await readResponseTextWithLimit(fetchResponse, MAX_FETCHED_RESPONSE_BYTES);
+  if (html instanceof Response) {
+    return html;
+  }
+
+  // Strip HTML server-side — duplicating the client logic to keep the worker self-contained.
+  let text = html;
+  text = text.replace(/<script[\s\S]*?<\/script>/gi, ' ');
+  text = text.replace(/<style[\s\S]*?<\/style>/gi, ' ');
+  text = text.replace(/<nav[\s\S]*?<\/nav>/gi, ' ');
+  text = text.replace(/<header[\s\S]*?<\/header>/gi, ' ');
+  text = text.replace(/<footer[\s\S]*?<\/footer>/gi, ' ');
+  text = text.replace(/<[^>]+>/g, ' ');
+  text = decodeXmlEntities(text).replace(/&nbsp;/g, ' ');
+  text = text.replace(/\s+/g, ' ').trim();
+
+  const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+  const title = titleMatch ? decodeXmlEntities(titleMatch[1].trim()) : undefined;
+
+  return json(200, { text, ...(title ? { title } : {}) });
+}
+
+async function handleParse(request: Request): Promise<Response> {
+  let body: unknown;
+  try {
+    body = await request.json();
+  } catch {
+    return json(400, { error: 'Body must be valid JSON' });
+  }
+
+  const payload = body as Record<string, unknown>;
+  if (typeof payload.content !== 'string' || typeof payload.mimeType !== 'string') {
+    return json(400, { error: 'Missing or invalid "content" or "mimeType" fields' });
+  }
+
+  const { content: base64, mimeType } = payload;
+  const normalized = mimeType.toLowerCase().trim();
+
+  if (base64.length > MAX_BASE64_CHARS) {
+    return json(413, { error: 'File too large' });
+  }
+
+  try {
+    // Decode base64 to binary
+    const binaryStr = atob(base64);
+    const bytes = new Uint8Array(binaryStr.length);
+    for (let i = 0; i < binaryStr.length; i += 1) {
+      bytes[i] = binaryStr.charCodeAt(i);
+    }
+    if (normalized === 'application/pdf') {
+      // Server-side PDF extraction using pdf-parse compatible approach via fetch to a text extractor
+      // For Cloudflare Workers, we use a simple text extraction heuristic
+      const textDecoder = new TextDecoder('utf-8', { fatal: false });
+      const rawText = textDecoder.decode(bytes);
+      // Extract readable text runs from the PDF binary (naive extraction for fallback)
+      const textRuns = rawText.match(/\(([^)]{2,})\)/g) ?? [];
+      const text = textRuns
+        .map((run) => run.slice(1, -1))
+        .join(' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      return json(200, { text });
+    }
+
+    if (
+      normalized === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+    ) {
+      const text = extractDocxText(bytes);
+      return json(200, { text });
+    }
+
+    return json(400, { error: `Unsupported mimeType: ${mimeType}` });
+  } catch (err) {
+    console.error('[parse] error:', err);
+    return json(500, { error: 'File could not be parsed' });
+  }
+}
+
 export async function handleProxyRequest(request: Request, env: ProxyEnv): Promise<Response> {
   const url = new URL(request.url);
 
@@ -125,35 +445,38 @@ export async function handleProxyRequest(request: Request, env: ProxyEnv): Promi
     return json(405, { error: 'Method not allowed' });
   }
 
-  if (url.pathname !== '/v1/complete' && url.pathname !== '/chat/completions') {
+  if (
+    url.pathname !== '/v1/complete'
+    && url.pathname !== '/chat/completions'
+    && url.pathname !== '/v1/scrape'
+    && url.pathname !== '/v1/parse'
+  ) {
     return json(404, { error: 'Not found' });
   }
 
-  // Validate app-level authentication when APP_SECRET is configured.
-  // Skipped in local dev (no secret set) so devs can test without secrets.
-  const appSecret = env.APP_SECRET;
-  if (appSecret) {
-    const authHeader = request.headers.get('Authorization');
-    const token = authHeader?.startsWith('Bearer ') ? authHeader.slice(7) : null;
-    if (token !== appSecret) {
-      return json(401, { error: 'Unauthorized' });
+  const access = await enforceRequestAccess(request, env);
+  if (access instanceof Response) {
+    return access;
+  }
+  const context = access;
+
+  if (url.pathname === '/v1/scrape') {
+    const response = await handleScrape(request);
+    if (response.ok) {
+      await recordRequestUsage(context, env);
     }
+    return response;
   }
 
-  const deviceId = request.headers.get('x-device-id')?.trim();
-  const authTypeHeader = request.headers.get('x-auth-type');
-  const byokKey = request.headers.get('x-byok-key');
-  const requestId = request.headers.get('x-request-id')?.trim();
-
-  if (!deviceId) {
-    return json(400, { error: 'Missing X-Device-ID header' });
+  if (url.pathname === '/v1/parse') {
+    const response = await handleParse(request);
+    if (response.ok) {
+      await recordRequestUsage(context, env);
+    }
+    return response;
   }
 
-  if (!isAuthType(authTypeHeader)) {
-    return json(400, { error: 'Invalid or missing X-Auth-Type header' });
-  }
-
-  const authType = authTypeHeader;
+  const { authType, byokKey, clientIp, deviceId, requestId } = context;
 
   const bodyText = await request.text();
   if (!bodyText.trim()) {
@@ -185,22 +508,6 @@ export async function handleProxyRequest(request: Request, env: ProxyEnv): Promi
     && payload.request.system?.toLowerCase().includes('supplementary')
   ) {
     return json(503, { error: 'Research stage is temporarily disabled' });
-  }
-
-  const clientIp = request.headers.get('cf-connecting-ip')
-    ?? request.headers.get('x-forwarded-for')?.split(',')[0]?.trim()
-    ?? undefined;
-
-  const rateCheck = await checkRateLimit(deviceId, authType, env.RATE_LIMIT, clientIp);
-  if (!rateCheck.allowed) {
-    return json(
-      429,
-      {
-        error: 'Rate limited',
-        details: rateCheck.reason,
-      },
-      rateCheck.retryAfterSeconds ? { 'Retry-After': String(rateCheck.retryAfterSeconds) } : undefined,
-    );
   }
 
   if (!enterActiveRequest(deviceId)) {
@@ -352,11 +659,8 @@ export async function handleProxyRequest(request: Request, env: ProxyEnv): Promi
       }
     }
 
-    const message = error instanceof Error ? error.message : String(error);
-    return json(500, {
-      error: 'Proxy request failed',
-      details: message.slice(0, 200),
-    });
+    console.error('[proxy] completion error:', error);
+    return json(500, { error: 'Proxy request failed' });
   } finally {
     if (!streamingResponse) {
       leaveActiveRequest(deviceId);
