@@ -3,7 +3,7 @@ import { strFromU8, unzipSync } from 'fflate';
 import { resolveProviderRoute } from './providers.js';
 import { VercelAITransport } from './transports/vercel-ai.js';
 import { FetchTransport } from './transports/fetch.js';
-import { CourseSchemaSchema } from './schema/course.schema.js';
+import { CourseSchemaSchema } from '../../../data/schema/course.schema.js';
 import type { Transport, TransportRequest } from './transports/types.js';
 import type {
   AuthType,
