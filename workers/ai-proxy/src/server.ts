@@ -42,16 +42,37 @@ async function relayResponse(res: express.Response, upstream: Response) {
 }
 
 app.all('*', async (req, res) => {
+  const start = Date.now();
   const origin = `${req.protocol}://${req.get('host')}`;
   const url = `${origin}${req.originalUrl}`;
+  let provider = '-';
+  let model = '-';
+  try {
+    const body = typeof req.body === 'string' ? JSON.parse(req.body) : req.body;
+    provider = body?.request?.providerId ?? '-';
+    model = body?.request?.modelId ?? '-';
+  } catch { /* not JSON */ }
+
+  console.log(`--> ${req.method} ${req.originalUrl} provider=${provider} model=${model}`);
+
   const request = new Request(url, {
     method: req.method,
     headers: req.headers as HeadersInit,
     body: req.method === 'GET' || req.method === 'HEAD' ? undefined : req.body,
   });
 
-  const response = await handleProxyRequest(request, env);
-  await relayResponse(res, response);
+  try {
+    const response = await handleProxyRequest(request, env);
+    const elapsed = Date.now() - start;
+    console.log(`<-- ${req.method} ${req.originalUrl} ${response.status} ${elapsed}ms`);
+    await relayResponse(res, response);
+  } catch (error) {
+    const elapsed = Date.now() - start;
+    console.error(`<-- ${req.method} ${req.originalUrl} ERROR ${elapsed}ms`, error);
+    if (!res.headersSent) {
+      res.status(500).json({ error: 'Internal proxy error' });
+    }
+  }
 });
 
 app.listen(port, () => {
