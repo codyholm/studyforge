@@ -106,6 +106,29 @@ function createDocxBase64(documentXml: string): string {
   return Buffer.from(archive).toString('base64');
 }
 
+function createDiagnosticRequest(options: {
+  method?: string;
+  path?: string;
+  headers?: Record<string, string>;
+  body?: string;
+} = {}): Request {
+  const method = options.method ?? 'GET';
+  const headers = new Headers({
+    'Content-Type': 'application/json',
+    'X-Device-ID': 'test-device',
+    'X-Auth-Type': 'byok',
+    'X-BYOK-Key': 'test-api-key',
+    ...options.headers,
+  });
+  const init: RequestInit = { method, headers };
+
+  if (options.body !== undefined) {
+    init.body = options.body;
+  }
+
+  return new Request(`http://localhost:8787${options.path ?? '/v1/diag/ping'}`, init);
+}
+
 const defaultEnv: ProxyEnv = {
   ANTHROPIC_KEY: 'proxy-key',
   GOOGLE_KEY: 'proxy-key',
@@ -219,6 +242,120 @@ describe('handleProxyRequest', () => {
   // -----------------------------------------------------------------------
   // Utility endpoints
   // -----------------------------------------------------------------------
+  describe('diagnostic endpoints', () => {
+    it('returns request metadata for authenticated GET /v1/diag/ping without rate limiting', async () => {
+      const req = createDiagnosticRequest({
+        headers: {
+          Authorization: 'Bearer secret123',
+          'X-Request-ID': 'diag-ping-1',
+        },
+      });
+      Object.defineProperty(req, 'cf', {
+        value: { httpProtocol: 'HTTP/3' },
+      });
+
+      const res = await handleProxyRequest(req, { ...defaultEnv, APP_SECRET: 'secret123' });
+      const body = await res.json() as {
+        ok: boolean;
+        method: string;
+        path: string;
+        bodyChars: number;
+        bodyBytes: number;
+        requestId: string;
+        httpProtocol: string;
+        headers: Record<string, unknown>;
+      };
+
+      expect(res.status).toBe(200);
+      expect(body).toMatchObject({
+        ok: true,
+        method: 'GET',
+        path: '/v1/diag/ping',
+        bodyChars: 0,
+        bodyBytes: 0,
+        requestId: 'diag-ping-1',
+        httpProtocol: 'HTTP/3',
+      });
+      expect(body.headers).toMatchObject({
+        authType: 'byok',
+        contentType: 'application/json',
+        deviceIdLength: 'test-device'.length,
+        hasAuthorization: true,
+        hasByokKey: true,
+        requestId: 'diag-ping-1',
+      });
+      const serializedBody = JSON.stringify(body);
+      expect(serializedBody).not.toContain('secret123');
+      expect(serializedBody).not.toContain('test-api-key');
+      expect(rateLimit.checkRateLimit).not.toHaveBeenCalled();
+      expect(rateLimit.recordUsage).not.toHaveBeenCalled();
+    });
+
+    it('returns body length metadata for authenticated POST /v1/diag/echo', async () => {
+      const bodyText = JSON.stringify({ hello: 'world' });
+      const req = createDiagnosticRequest({
+        method: 'POST',
+        path: '/v1/diag/echo',
+        headers: { 'X-Request-ID': 'diag-echo-1' },
+        body: bodyText,
+      });
+
+      const res = await handleProxyRequest(req, defaultEnv);
+      const body = await res.json() as {
+        method: string;
+        path: string;
+        bodyChars: number;
+        bodyBytes: number;
+        requestId: string;
+      };
+
+      expect(res.status).toBe(200);
+      expect(body).toMatchObject({
+        method: 'POST',
+        path: '/v1/diag/echo',
+        bodyChars: bodyText.length,
+        bodyBytes: new TextEncoder().encode(bodyText).byteLength,
+        requestId: 'diag-echo-1',
+      });
+    });
+
+    it('rejects oversized POST /v1/diag/echo bodies', async () => {
+      const req = createDiagnosticRequest({
+        method: 'POST',
+        path: '/v1/diag/echo',
+        body: 'x'.repeat(100_001),
+      });
+
+      const res = await handleProxyRequest(req, defaultEnv);
+      const body = await res.json() as { error: string };
+
+      expect(res.status).toBe(413);
+      expect(body.error).toBe('Diagnostic body too large');
+      expect(rateLimit.checkRateLimit).not.toHaveBeenCalled();
+    });
+
+    it('requires APP_SECRET on diagnostic routes when configured', async () => {
+      const req = createDiagnosticRequest();
+
+      const res = await handleProxyRequest(req, { ...defaultEnv, APP_SECRET: 'secret123' });
+
+      expect(res.status).toBe(401);
+      expect(rateLimit.checkRateLimit).not.toHaveBeenCalled();
+    });
+
+    it('returns 405 when a diagnostic path uses the wrong method', async () => {
+      const req = createDiagnosticRequest({
+        method: 'POST',
+        path: '/v1/diag/ping',
+        body: '{}',
+      });
+
+      const res = await handleProxyRequest(req, defaultEnv);
+
+      expect(res.status).toBe(405);
+    });
+  });
+
   describe('utility endpoints', () => {
     it('requires APP_SECRET on /v1/scrape when configured', async () => {
       const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
@@ -466,6 +603,7 @@ describe('handleProxyRequest', () => {
       const req = createRequest();
       const res = await handleProxyRequest(req, defaultEnv);
       expect(res.headers.get('Access-Control-Allow-Origin')).toBe('*');
+      expect(res.headers.get('Access-Control-Allow-Methods')).toContain('GET');
       expect(res.headers.get('Access-Control-Allow-Methods')).toContain('POST');
     });
   });

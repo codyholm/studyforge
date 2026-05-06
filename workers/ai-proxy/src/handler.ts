@@ -31,7 +31,7 @@ const fetchFallback = new FetchTransport();
 
 const CORS_HEADERS: Record<string, string> = {
   'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Methods': 'POST,OPTIONS',
+  'Access-Control-Allow-Methods': 'GET,POST,OPTIONS',
   'Access-Control-Allow-Headers': 'Content-Type,Authorization,X-Device-ID,X-Auth-Type,X-BYOK-Key,X-Request-ID',
 };
 
@@ -71,6 +71,29 @@ interface RequestContext {
   clientIp?: string;
   byokKey: string | null;
   requestId?: string;
+}
+
+interface DiagnosticHeaders {
+  accept?: string;
+  contentType?: string;
+  userAgent?: string;
+  authType?: string;
+  requestId?: string;
+  deviceIdLength: number;
+  hasAuthorization: boolean;
+  hasByokKey: boolean;
+}
+
+interface DiagnosticResponse {
+  ok: true;
+  timestamp: string;
+  method: string;
+  path: string;
+  bodyChars: number;
+  bodyBytes: number;
+  requestId?: string;
+  httpProtocol?: string;
+  headers: DiagnosticHeaders;
 }
 
 function withCors(headers?: HeadersInit): Headers {
@@ -188,6 +211,92 @@ function getRequestContext(request: Request): RequestContext | Response {
     byokKey: request.headers.get('x-byok-key'),
     requestId: request.headers.get('x-request-id')?.trim() || undefined,
   };
+}
+
+function getCfHttpProtocol(request: Request): string | undefined {
+  const cf = (request as Request & { cf?: { httpProtocol?: unknown } }).cf;
+  return typeof cf?.httpProtocol === 'string' ? cf.httpProtocol : undefined;
+}
+
+function getDiagnosticHeaders(request: Request): DiagnosticHeaders {
+  const deviceId = request.headers.get('x-device-id')?.trim();
+
+  return {
+    accept: request.headers.get('accept') ?? undefined,
+    contentType: request.headers.get('content-type') ?? undefined,
+    userAgent: request.headers.get('user-agent') ?? undefined,
+    authType: request.headers.get('x-auth-type') ?? undefined,
+    requestId: request.headers.get('x-request-id')?.trim() || undefined,
+    deviceIdLength: deviceId?.length ?? 0,
+    hasAuthorization: Boolean(request.headers.get('authorization')),
+    hasByokKey: Boolean(request.headers.get('x-byok-key')),
+  };
+}
+
+function authenticateDiagnosticRequest(request: Request, env: ProxyEnv): RequestContext | Response {
+  const authError = authenticateAppRequest(request, env);
+  if (authError) {
+    return authError;
+  }
+
+  return getRequestContext(request);
+}
+
+async function readDiagnosticEchoBody(request: Request): Promise<string | Response> {
+  const contentLengthHeader = request.headers.get('content-length');
+  if (contentLengthHeader) {
+    const contentLength = Number.parseInt(contentLengthHeader, 10);
+    if (Number.isFinite(contentLength) && contentLength > MAX_BODY_CHARS) {
+      return json(413, { error: 'Diagnostic body too large' });
+    }
+  }
+
+  const bodyText = await request.text();
+  if (bodyText.length > MAX_BODY_CHARS) {
+    return json(413, { error: 'Diagnostic body too large' });
+  }
+
+  return bodyText;
+}
+
+async function handleDiagnostic(request: Request, env: ProxyEnv, url: URL): Promise<Response> {
+  const isPing = url.pathname === '/v1/diag/ping';
+  const isEcho = url.pathname === '/v1/diag/echo';
+
+  if (!isPing && !isEcho) {
+    return json(404, { error: 'Not found' });
+  }
+
+  if ((isPing && request.method !== 'GET') || (isEcho && request.method !== 'POST')) {
+    return json(405, { error: 'Method not allowed' });
+  }
+
+  const access = authenticateDiagnosticRequest(request, env);
+  if (access instanceof Response) {
+    return access;
+  }
+
+  const bodyResult = isEcho ? await readDiagnosticEchoBody(request) : '';
+  if (bodyResult instanceof Response) {
+    return bodyResult;
+  }
+
+  const bodyText = bodyResult;
+  const payload: DiagnosticResponse = {
+    ok: true,
+    timestamp: new Date().toISOString(),
+    method: request.method,
+    path: url.pathname,
+    bodyChars: bodyText.length,
+    bodyBytes: new TextEncoder().encode(bodyText).byteLength,
+    requestId: access.requestId,
+    httpProtocol: getCfHttpProtocol(request),
+    headers: getDiagnosticHeaders(request),
+  };
+
+  console.log('[diag] proxy request', JSON.stringify(payload));
+
+  return json(200, payload);
 }
 
 async function enforceRequestAccess(request: Request, env: ProxyEnv): Promise<RequestContext | Response> {
@@ -439,6 +548,10 @@ export async function handleProxyRequest(request: Request, env: ProxyEnv): Promi
       status: 204,
       headers: withCors(),
     });
+  }
+
+  if (url.pathname.startsWith('/v1/diag/')) {
+    return handleDiagnostic(request, env, url);
   }
 
   if (request.method !== 'POST') {
