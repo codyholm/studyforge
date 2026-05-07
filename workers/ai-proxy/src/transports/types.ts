@@ -10,6 +10,13 @@ export interface TransportUsage {
   outputTokens: number;
 }
 
+export interface TransportSearchMetadata {
+  provider: 'synthetic';
+  queryCount: number;
+  resultCount: number;
+  durationMs: number;
+}
+
 export interface TransportRequest {
   providerId: string;
   apiKey: string;
@@ -28,6 +35,7 @@ export interface TransportResult {
   usage: TransportUsage;
   finishReason?: string;
   sources?: Array<{ url: string; title?: string }>;
+  search?: TransportSearchMetadata;
   stepCount?: number;
   toolCallCount?: number;
   raw?: unknown;
@@ -38,6 +46,7 @@ export interface StreamChunk {
   delta: string;
   usage?: TransportUsage;
   finishReason?: string;
+  search?: TransportSearchMetadata;
   stepCount?: number;
   toolCallCount?: number;
 }

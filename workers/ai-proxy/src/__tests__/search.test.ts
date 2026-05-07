@@ -81,6 +81,27 @@ describe('SyntheticSearchAdapter', () => {
     });
   });
 
+  it('passes the request AbortSignal to Synthetic search fetch', async () => {
+    const fetchImpl = createFetch(jsonResponse({ results: [] }));
+    const adapter = new SyntheticSearchAdapter(fetchImpl);
+    const abortController = new AbortController();
+    const request = {
+      apiKey: 'synthetic-key',
+      baseURL: 'https://api.synthetic.new/openai/v1',
+      query: 'Swift URLSession caching',
+      signal: abortController.signal,
+    };
+
+    await adapter.search(request);
+
+    expect(fetchImpl).toHaveBeenCalledWith(
+      'https://api.synthetic.new/v2/search',
+      expect.objectContaining({
+        signal: abortController.signal,
+      }),
+    );
+  });
+
   it('caps query length, snippets, title, and result count while dropping invalid URLs', async () => {
     const validResults = Array.from({ length: SYNTHETIC_SEARCH_MAX_RESULTS + 2 }, (_, index) => ({
       url: `https://example.com/${index}`,

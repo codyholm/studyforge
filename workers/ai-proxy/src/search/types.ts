@@ -12,6 +12,7 @@ export interface WebSearchRequest {
   baseURL: string;
   query: string;
   maxResults?: number;
+  signal?: AbortSignal;
 }
 
 export interface WebSearchMetadata {

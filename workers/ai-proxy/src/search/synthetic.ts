@@ -61,6 +61,7 @@ export class SyntheticSearchAdapter implements WebSearchAdapter {
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({ query }),
+      ...(request.signal ? { signal: request.signal } : {}),
     });
     const responseText = await readResponseText(response, request.apiKey);
 
