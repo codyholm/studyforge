@@ -26,6 +26,7 @@ npm run deploy
 - `SYNTHETIC_BASE_URL` default `https://api.synthetic.new/openai/v1`
 - `OPENAI_KEY` (optional)
 - `OPENAI_BASE_URL` default `https://api.openai.com/v1`
+- `ADMIN_SECRET` enables the internal `X-Admin-Bypass` debugging path. Matching requests skip proxy rate limiting and receive the upstream provider error message instead of the masked `Proxy request failed` response.
 - `TRANSPORT_OVERRIDE=fetch` (optional emergency fallback) bypasses the AI SDK transport and calls provider APIs directly.
 - `PROXY_DISABLE_STREAMING=true` disables stream requests
 - `PROXY_DISABLE_RESEARCH=true` blocks research stage requests

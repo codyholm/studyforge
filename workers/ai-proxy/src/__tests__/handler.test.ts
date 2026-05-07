@@ -295,6 +295,78 @@ describe('handleProxyRequest', () => {
   });
 
   // -----------------------------------------------------------------------
+  // Admin bypass
+  // -----------------------------------------------------------------------
+  describe('admin bypass', () => {
+    it('skips completion rate limiting and usage accounting when X-Admin-Bypass matches ADMIN_SECRET', async () => {
+      vi.mocked(rateLimit.checkRateLimit).mockResolvedValue({
+        allowed: false,
+        reason: 'Hourly rate limit exceeded.',
+        retryAfterSeconds: 42,
+      });
+      const req = createRequest({
+        headers: { 'X-Admin-Bypass': 'debug-secret' },
+      });
+
+      const res = await handleProxyRequest(req, { ...defaultEnv, ADMIN_SECRET: 'debug-secret' });
+      const body = await res.json() as Record<string, unknown>;
+
+      expect(res.status).toBe(200);
+      expect(body.content).toBe('mock response');
+      expect(rateLimit.checkRateLimit).not.toHaveBeenCalled();
+      expect(rateLimit.recordUsage).not.toHaveBeenCalled();
+    });
+
+    it('uses normal rate limiting when X-Admin-Bypass does not match ADMIN_SECRET', async () => {
+      vi.mocked(rateLimit.checkRateLimit).mockResolvedValueOnce({
+        allowed: false,
+        reason: 'Hourly rate limit exceeded.',
+        retryAfterSeconds: 42,
+      });
+      const req = createRequest({
+        headers: { 'X-Admin-Bypass': 'wrong-secret' },
+      });
+
+      const res = await handleProxyRequest(req, { ...defaultEnv, ADMIN_SECRET: 'debug-secret' });
+      const body = await res.json() as Record<string, unknown>;
+
+      expect(res.status).toBe(429);
+      expect(res.headers.get('Retry-After')).toBe('42');
+      expect(body).toEqual({
+        error: 'Rate limited',
+        details: 'Hourly rate limit exceeded.',
+      });
+      expect(rateLimit.checkRateLimit).toHaveBeenCalledWith('test-device', 'byok', undefined, undefined);
+      expect(rateLimit.recordUsage).not.toHaveBeenCalled();
+    });
+
+    it('skips utility endpoint rate limiting and usage accounting when X-Admin-Bypass matches ADMIN_SECRET', async () => {
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+        new Response('<html><body>Hello</body></html>', { status: 200 }),
+      );
+      vi.mocked(rateLimit.checkRateLimit).mockResolvedValue({
+        allowed: false,
+        reason: 'Hourly rate limit exceeded.',
+        retryAfterSeconds: 42,
+      });
+      const req = createRequest({
+        path: '/v1/scrape',
+        headers: { 'X-Admin-Bypass': 'debug-secret' },
+        body: { url: 'https://example.com' },
+      });
+
+      const res = await handleProxyRequest(req, { ...defaultEnv, ADMIN_SECRET: 'debug-secret' });
+      const body = await res.json() as Record<string, string>;
+
+      expect(res.status).toBe(200);
+      expect(body.text).toContain('Hello');
+      expect(fetchSpy).toHaveBeenCalled();
+      expect(rateLimit.checkRateLimit).not.toHaveBeenCalled();
+      expect(rateLimit.recordUsage).not.toHaveBeenCalled();
+    });
+  });
+
+  // -----------------------------------------------------------------------
   // Utility endpoints
   // -----------------------------------------------------------------------
   describe('diagnostic endpoints', () => {
@@ -685,7 +757,7 @@ describe('handleProxyRequest', () => {
       expect(body.content).toBe('{"test": true}');
     });
 
-    it('logs sanitized provider error metadata for structured failures', async () => {
+    it('masks provider error messages for normal structured failures', async () => {
       const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
       const req = createRequest({
         body: {
@@ -702,7 +774,6 @@ describe('handleProxyRequest', () => {
       const body = await res.json() as Record<string, unknown>;
       expect(body).toEqual({
         error: 'Proxy request failed',
-        details: 'AI_APICallError | status 504 | code gateway_timeout | upstream timed out',
       });
 
       const errorCall = errorSpy.mock.calls.find(([payload]) =>
@@ -733,6 +804,31 @@ describe('handleProxyRequest', () => {
       errorSpy.mockRestore();
     });
 
+    it('returns the raw provider error message for admin-bypassed structured failures', async () => {
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const req = createRequest({
+        headers: { 'X-Admin-Bypass': 'debug-secret' },
+        body: {
+          providerId: 'anthropic',
+          modelId: 'throw-structured',
+          request: { messages: [{ role: 'user', content: 'Generate secret prompt' }], maxTokens: 1000 },
+          structured: true,
+        },
+      });
+
+      const res = await handleProxyRequest(req, { ...defaultEnv, ADMIN_SECRET: 'debug-secret' });
+      expect(res.status).toBe(500);
+
+      const body = await res.json() as Record<string, unknown>;
+      expect(body).toEqual({
+        error: 'upstream timed out',
+        details: 'AI_APICallError | status 504 | code gateway_timeout | upstream timed out',
+      });
+      expect(rateLimit.checkRateLimit).not.toHaveBeenCalled();
+      expect(rateLimit.recordUsage).not.toHaveBeenCalled();
+      errorSpy.mockRestore();
+    });
+
     it('uses FetchTransport when TRANSPORT_OVERRIDE=fetch', async () => {
       const req = createRequest();
       const res = await handleProxyRequest(req, {
@@ -756,6 +852,7 @@ describe('handleProxyRequest', () => {
       expect(res.headers.get('Access-Control-Allow-Origin')).toBe('*');
       expect(res.headers.get('Access-Control-Allow-Methods')).toContain('GET');
       expect(res.headers.get('Access-Control-Allow-Methods')).toContain('POST');
+      expect(res.headers.get('Access-Control-Allow-Headers')).toContain('X-Admin-Bypass');
     });
   });
 });
