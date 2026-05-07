@@ -1109,8 +1109,9 @@ describe('handleProxyRequest', () => {
     });
 
     it('records usage for successful /v1/scrape requests', async () => {
+      const readable = readableWords(90);
       vi.spyOn(globalThis, 'fetch').mockResolvedValue(
-        new Response('<html><title>Example &amp; Title</title><body>Hello <b>world</b></body></html>', {
+        new Response(`<html><title>Example &amp; Title</title><body>Hello <b>world</b> ${readable}</body></html>`, {
           status: 200,
           headers: { 'content-type': 'text/html' },
         }),
@@ -1128,6 +1129,27 @@ describe('handleProxyRequest', () => {
       expect(body.text).toContain('Hello world');
       expect(rateLimit.checkRateLimit).toHaveBeenCalledWith('test-device', 'byok', undefined, undefined);
       expect(rateLimit.recordUsage).toHaveBeenCalledWith('test-device', 'byok', undefined, undefined);
+    });
+
+    it('rejects full scrape responses with too little readable text', async () => {
+      vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+        new Response('<html><title>Thin</title><body>Hello world</body></html>', {
+          status: 200,
+          headers: { 'content-type': 'text/html' },
+        }),
+      );
+      const req = createRequest({
+        path: '/v1/scrape',
+        body: { url: 'https://example.com/thin' },
+      });
+
+      const res = await handleProxyRequest(req, defaultEnv);
+
+      expect(res.status).toBe(502);
+      await expect(res.json()).resolves.toMatchObject({
+        error: 'Source does not expose enough readable text for ingestion.',
+      });
+      expect(rateLimit.recordUsage).not.toHaveBeenCalled();
     });
 
     it('rejects unsafe redirects during full scrape ingestion', async () => {

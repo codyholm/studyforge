@@ -271,6 +271,15 @@ export async function scrapeReadableSourceUrl(
   const text = isPlainText
     ? normalizeReadableWhitespace(body.text)
     : extractReadableText(body.text);
+  const readableFailure = classifyReadableTextFailure(text, body.text);
+  if (readableFailure) {
+    return {
+      ok: false,
+      reason: readableFailure,
+      message: 'Source does not expose enough readable text for ingestion.',
+    };
+  }
+
   const title = isPlainText ? null : extractTitle(body.text);
 
   return {
