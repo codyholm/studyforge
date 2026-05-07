@@ -1112,6 +1112,7 @@ describe('handleProxyRequest', () => {
       vi.spyOn(globalThis, 'fetch').mockResolvedValue(
         new Response('<html><title>Example &amp; Title</title><body>Hello <b>world</b></body></html>', {
           status: 200,
+          headers: { 'content-type': 'text/html' },
         }),
       );
       const req = createRequest({
@@ -1127,6 +1128,31 @@ describe('handleProxyRequest', () => {
       expect(body.text).toContain('Hello world');
       expect(rateLimit.checkRateLimit).toHaveBeenCalledWith('test-device', 'byok', undefined, undefined);
       expect(rateLimit.recordUsage).toHaveBeenCalledWith('test-device', 'byok', undefined, undefined);
+    });
+
+    it('rejects unsafe redirects during full scrape ingestion', async () => {
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+        new Response(null, {
+          status: 302,
+          headers: { location: 'http://127.0.0.1/admin' },
+        }),
+      );
+      const req = createRequest({
+        path: '/v1/scrape',
+        body: { url: 'https://example.com/redirect' },
+      });
+
+      const res = await handleProxyRequest(req, defaultEnv);
+
+      expect(res.status).toBe(400);
+      await expect(res.json()).resolves.toMatchObject({
+        error: 'Redirect target is not safe to fetch.',
+      });
+      expect(fetchSpy).toHaveBeenCalledWith(
+        'https://example.com/redirect',
+        expect.objectContaining({ redirect: 'manual' }),
+      );
+      expect(rateLimit.recordUsage).not.toHaveBeenCalled();
     });
 
     it('returns 413 when scraped content exceeds 2 MB', async () => {

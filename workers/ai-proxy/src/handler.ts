@@ -19,7 +19,7 @@ import type {
   SourceVerifyRequest,
 } from './types.js';
 import { AI_BUDGETS } from './budgets.js';
-import { verifySourceUrls } from './source-utils.js';
+import { scrapeReadableSourceUrl, verifySourceUrls } from './source-utils.js';
 
 interface IdempotencyEntry {
   hash: string;
@@ -464,23 +464,6 @@ function completionErrorPayload(summary: CompletionErrorSummary, adminBypass: bo
   };
 }
 
-function isPrivateHost(hostname: string): boolean {
-  // Block common private/reserved ranges and localhost
-  if (hostname === 'localhost' || hostname === '[::1]') return true;
-  if (hostname.endsWith('.local') || hostname.endsWith('.internal')) return true;
-  const parts = hostname.split('.');
-  if (parts.length === 4 && parts.every((p) => /^\d+$/.test(p))) {
-    const [a, b] = parts.map(Number);
-    if (a === 10) return true;                           // 10.0.0.0/8
-    if (a === 172 && b >= 16 && b <= 31) return true;    // 172.16.0.0/12
-    if (a === 192 && b === 168) return true;              // 192.168.0.0/16
-    if (a === 127) return true;                           // 127.0.0.0/8
-    if (a === 169 && b === 254) return true;              // link-local
-    if (a === 0) return true;                             // 0.0.0.0/8
-  }
-  return false;
-}
-
 function authenticateAppRequest(request: Request, env: ProxyEnv): Response | null {
   const appSecret = env.APP_SECRET;
   if (!appSecret) {
@@ -720,57 +703,6 @@ async function recordRequestUsage(context: RequestContext, env: ProxyEnv): Promi
   await recordUsage(context.deviceId, context.authType, env.RATE_LIMIT, context.clientIp);
 }
 
-async function readResponseTextWithLimit(fetchResponse: Response, maxBytes: number): Promise<string | Response> {
-  const contentLengthHeader = fetchResponse.headers.get('content-length');
-  if (contentLengthHeader) {
-    const contentLength = Number.parseInt(contentLengthHeader, 10);
-    if (Number.isFinite(contentLength) && contentLength > maxBytes) {
-      return json(413, { error: 'Fetched content too large' });
-    }
-  }
-
-  if (!fetchResponse.body) {
-    const bytes = new Uint8Array(await fetchResponse.arrayBuffer());
-    if (bytes.byteLength > maxBytes) {
-      return json(413, { error: 'Fetched content too large' });
-    }
-
-    return new TextDecoder('utf-8', { fatal: false }).decode(bytes);
-  }
-
-  const reader = fetchResponse.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let totalBytes = 0;
-
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) {
-      break;
-    }
-
-    if (!value) {
-      continue;
-    }
-
-    totalBytes += value.byteLength;
-    if (totalBytes > maxBytes) {
-      await reader.cancel();
-      return json(413, { error: 'Fetched content too large' });
-    }
-
-    chunks.push(value);
-  }
-
-  const bytes = new Uint8Array(totalBytes);
-  let offset = 0;
-  for (const chunk of chunks) {
-    bytes.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-
-  return new TextDecoder('utf-8', { fatal: false }).decode(bytes);
-}
-
 function extractDocxText(bytes: Uint8Array): string {
   const files = unzipSync(bytes);
   const documentXml = files['word/document.xml'];
@@ -918,55 +850,30 @@ async function handleScrape(request: Request): Promise<Response> {
 
   const rawUrl = (body as Record<string, unknown>).url as string;
 
-  let parsed: URL;
+  let scraped: Awaited<ReturnType<typeof scrapeReadableSourceUrl>>;
   try {
-    parsed = new URL(rawUrl);
-  } catch {
-    return json(400, { error: 'Invalid URL format' });
-  }
-
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    return json(400, { error: 'Only HTTP and HTTPS URLs are allowed' });
-  }
-
-  if (isPrivateHost(parsed.hostname)) {
-    return json(400, { error: 'URLs pointing to private/internal networks are not allowed' });
-  }
-
-  let fetchResponse: Response;
-  try {
-    fetchResponse = await fetch(parsed.href, {
-      headers: { 'User-Agent': 'StudyForge/1.0 (+https://studyforge.app)' },
-    });
+    scraped = await scrapeReadableSourceUrl(rawUrl, MAX_FETCHED_RESPONSE_BYTES);
   } catch (err) {
     console.error('[scrape] fetch error:', err);
     return json(502, { error: 'Failed to fetch URL' });
   }
 
-  if (!fetchResponse.ok) {
-    return json(502, { error: `URL returned HTTP ${fetchResponse.status}` });
+  if (!scraped.ok) {
+    if (scraped.reason === 'too-large') {
+      return json(413, { error: 'Fetched content too large' });
+    }
+    if (scraped.reason === 'unsafe-url' || scraped.reason === 'unsupported-content-type') {
+      return json(400, { error: scraped.message });
+    }
+    return json(502, { error: scraped.message });
   }
 
-  const html = await readResponseTextWithLimit(fetchResponse, MAX_FETCHED_RESPONSE_BYTES);
-  if (html instanceof Response) {
-    return html;
-  }
-
-  // Strip HTML server-side — duplicating the client logic to keep the worker self-contained.
-  let text = html;
-  text = text.replace(/<script[\s\S]*?<\/script>/gi, ' ');
-  text = text.replace(/<style[\s\S]*?<\/style>/gi, ' ');
-  text = text.replace(/<nav[\s\S]*?<\/nav>/gi, ' ');
-  text = text.replace(/<header[\s\S]*?<\/header>/gi, ' ');
-  text = text.replace(/<footer[\s\S]*?<\/footer>/gi, ' ');
-  text = text.replace(/<[^>]+>/g, ' ');
-  text = decodeXmlEntities(text).replace(/&nbsp;/g, ' ');
-  text = text.replace(/\s+/g, ' ').trim();
-
-  const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
-  const title = titleMatch ? decodeXmlEntities(titleMatch[1].trim()) : undefined;
-
-  return json(200, { text, ...(title ? { title } : {}) });
+  return json(200, {
+    text: scraped.text,
+    ...(scraped.title ? { title: scraped.title } : {}),
+    finalUrl: scraped.finalUrl,
+    ...(scraped.contentType ? { contentType: scraped.contentType } : {}),
+  });
 }
 
 async function handleParse(request: Request): Promise<Response> {

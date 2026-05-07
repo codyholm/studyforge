@@ -125,7 +125,7 @@ async function readResponsePrefix(response: Response, maxBytes: number): Promise
   return new TextDecoder('utf-8', { fatal: false }).decode(bytes);
 }
 
-async function fetchWithManualRedirects(rawUrl: string): Promise<
+export async function fetchWithManualRedirects(rawUrl: string): Promise<
   | { ok: true; response: Response; finalUrl: string }
   | { ok: false; reason: SourceVerifyFailureReason; message: string }
 > {
@@ -165,6 +165,121 @@ async function fetchWithManualRedirects(rawUrl: string): Promise<
   }
 
   return { ok: false, reason: 'unreachable', message: 'Too many redirects.' };
+}
+
+export async function readResponseTextWithLimit(
+  response: Response,
+  maxBytes: number,
+): Promise<
+  | { ok: true; text: string }
+  | { ok: false; reason: SourceVerifyFailureReason; message: string }
+> {
+  const contentLengthHeader = response.headers.get('content-length');
+  if (contentLengthHeader) {
+    const contentLength = Number.parseInt(contentLengthHeader, 10);
+    if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+      return { ok: false, reason: 'too-large', message: 'Fetched content too large' };
+    }
+  }
+
+  if (!response.body) {
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    if (bytes.byteLength > maxBytes) {
+      return { ok: false, reason: 'too-large', message: 'Fetched content too large' };
+    }
+
+    return {
+      ok: true,
+      text: new TextDecoder('utf-8', { fatal: false }).decode(bytes),
+    };
+  }
+
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) {
+      break;
+    }
+
+    if (!value) {
+      continue;
+    }
+
+    totalBytes += value.byteLength;
+    if (totalBytes > maxBytes) {
+      await reader.cancel().catch(() => undefined);
+      return { ok: false, reason: 'too-large', message: 'Fetched content too large' };
+    }
+
+    chunks.push(value);
+  }
+
+  const bytes = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+
+  return {
+    ok: true,
+    text: new TextDecoder('utf-8', { fatal: false }).decode(bytes),
+  };
+}
+
+export async function scrapeReadableSourceUrl(
+  rawUrl: string,
+  maxBytes: number,
+): Promise<
+  | { ok: true; text: string; title?: string; finalUrl: string; contentType?: string }
+  | { ok: false; reason: SourceVerifyFailureReason; message: string; status?: number }
+> {
+  if (classifyUnsafeSourceUrl(rawUrl)) {
+    return { ok: false, reason: 'unsafe-url', message: 'URL is not safe to fetch.' };
+  }
+
+  const fetched = await fetchWithManualRedirects(rawUrl);
+  if (!fetched.ok) {
+    return fetched;
+  }
+
+  const { response, finalUrl } = fetched;
+  if (!response.ok) {
+    return {
+      ok: false,
+      reason: failureReasonForStatus(response.status),
+      message: `URL returned HTTP ${response.status}`,
+      status: response.status,
+    };
+  }
+
+  const contentType = contentTypeValue(response);
+  const baseContentType = contentTypeBase(contentType);
+  if (!ACCEPTED_CONTENT_TYPES.has(baseContentType)) {
+    return { ok: false, reason: 'unsupported-content-type', message: 'Source content type is not supported.' };
+  }
+
+  const body = await readResponseTextWithLimit(response, maxBytes);
+  if (!body.ok) {
+    return body;
+  }
+
+  const isPlainText = baseContentType === 'text/plain';
+  const text = isPlainText
+    ? normalizeReadableWhitespace(body.text)
+    : extractReadableText(body.text);
+  const title = isPlainText ? null : extractTitle(body.text);
+
+  return {
+    ok: true,
+    text,
+    ...(title ? { title } : {}),
+    finalUrl,
+    ...(contentType ? { contentType } : {}),
+  };
 }
 
 async function verifyOneSourceUnsafe(source: SourceVerifyRequest['sources'][number]): Promise<SourceVerifyResult> {
