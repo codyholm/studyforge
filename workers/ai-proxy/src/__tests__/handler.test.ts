@@ -12,7 +12,7 @@ import { strToU8, zipSync } from 'fflate';
 import { handleProxyRequest } from '../handler.js';
 import { AI_BUDGETS } from '../budgets.js';
 import * as rateLimit from '../rate-limit.js';
-import type { ProxyEnv } from '../types.js';
+import type { ProxyCompletionRequest, ProxyEnv } from '../types.js';
 
 // Mock transports and rate limiting
 vi.mock('../transports/vercel-ai.js', () => ({
@@ -155,6 +155,20 @@ function createDiagnosticRequest(options: {
   return new Request(`http://localhost:8787${options.path ?? '/v1/diag/ping'}`, init);
 }
 
+const tinyDiagnosticCompletionPayload = {
+  stage: 'analysis',
+  providerId: 'synthetic',
+  modelId: 'hf:moonshotai/Kimi-K2.6',
+  request: {
+    system: 'Reply with one short sentence for a StudyForge network diagnostic.',
+    messages: [{ role: 'user', content: 'Say diagnostic ok.' }],
+    maxTokens: 24,
+    temperature: 0,
+    responseFormat: 'text',
+  },
+  stream: false,
+} satisfies ProxyCompletionRequest;
+
 const defaultEnv: ProxyEnv = {
   ANTHROPIC_KEY: 'proxy-key',
   GOOGLE_KEY: 'proxy-key',
@@ -237,6 +251,21 @@ describe('handleProxyRequest', () => {
       const req = createRequest({ body: { providerId: 'anthropic' } });
       const res = await handleProxyRequest(req, defaultEnv);
       expect(res.status).toBe(400);
+    });
+
+    it('returns a Worker HTTP error for a malformed network diagnostic completion probe', async () => {
+      const req = createRequest({
+        headers: { 'X-Request-ID': 'netdiag-test-malformed' },
+        body: { diagnostic: true },
+      });
+
+      const res = await handleProxyRequest(req, defaultEnv);
+
+      expect(res.status).toBe(400);
+      await expect(res.json()).resolves.toEqual({ error: 'Malformed payload' });
+      expect(rateLimit.checkRateLimit).toHaveBeenCalledWith('test-device', 'byok', undefined, undefined);
+      expect(rateLimit.recordUsage).not.toHaveBeenCalled();
+      expect(rateLimit.enterActiveRequest).not.toHaveBeenCalled();
     });
 
     it('returns 413 when the completion request exceeds the shared body budget', async () => {
@@ -653,6 +682,53 @@ describe('handleProxyRequest', () => {
       const body = await res.json() as Record<string, unknown>;
       expect(body.content).toBe('mock response');
       expect(body.usage).toEqual({ inputTokens: 10, outputTokens: 20 });
+    });
+
+    it('routes a tiny valid network diagnostic completion probe through the non-streaming handler', async () => {
+      const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+      const req = createRequest({
+        headers: { 'X-Request-ID': 'netdiag-test-valid' },
+        body: tinyDiagnosticCompletionPayload,
+      });
+
+      const res = await handleProxyRequest(req, defaultEnv);
+      const body = await res.json() as Record<string, unknown>;
+
+      expect(res.status).toBe(200);
+      expect(body.content).toBe('mock response');
+      expect(body.usage).toEqual({ inputTokens: 10, outputTokens: 20 });
+      expect(rateLimit.checkRateLimit).toHaveBeenCalledWith('test-device', 'byok', undefined, undefined);
+      expect(rateLimit.recordUsage).toHaveBeenCalledWith('test-device', 'byok', undefined, undefined);
+
+      const usageCall = logSpy.mock.calls.find(([payload]) =>
+        typeof payload === 'object'
+        && payload !== null
+        && (payload as Record<string, unknown>).event === 'completion_usage',
+      );
+      expect(usageCall).toBeDefined();
+
+      const payload = usageCall?.[0] as Record<string, unknown>;
+      expect(payload).toMatchObject({
+        event: 'completion_usage',
+        status: 200,
+        stage: 'analysis',
+        providerId: 'synthetic',
+        modelId: 'hf:moonshotai/Kimi-K2.6',
+        authType: 'byok',
+        requestId: 'netdiag-test-valid',
+        structured: false,
+        stream: false,
+        toolCallCount: 0,
+        sourceCount: 0,
+        stepCount: 1,
+        inputTokens: 10,
+        outputTokens: 20,
+        totalTokens: 30,
+        maxTokens: 24,
+        finishReason: 'stop',
+      });
+      expect(JSON.stringify(payload)).not.toContain('Say diagnostic ok.');
+      logSpy.mockRestore();
     });
 
     it('returns SSE stream for stream=true requests', async () => {
