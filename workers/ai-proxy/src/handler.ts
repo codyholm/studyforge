@@ -173,7 +173,7 @@ function countSources(result: { sources?: Array<{ url: string; title?: string }>
 
 function logCompletionUsage(options: {
   payload: ProxyCompletionRequest;
-  result: Pick<TransportResult, 'usage' | 'finishReason' | 'sources' | 'stepCount' | 'toolCallCount'>;
+  result: Pick<TransportResult, 'usage' | 'finishReason' | 'sources' | 'search' | 'stepCount' | 'toolCallCount'>;
   authType: AuthType;
   durationMs: number;
   bodyChars: number;
@@ -195,6 +195,10 @@ function logCompletionUsage(options: {
     toolsRequested: payload.request.tools ?? [],
     toolCallCount: result.toolCallCount ?? 0,
     sourceCount: countSources(result),
+    searchProvider: result.search?.provider,
+    searchQueryCount: result.search?.queryCount ?? 0,
+    searchResultCount: result.search?.resultCount ?? 0,
+    searchDurationMs: result.search?.durationMs,
     stepCount: result.stepCount ?? 1,
     inputTokens: usage.inputTokens,
     outputTokens: usage.outputTokens,
@@ -277,7 +281,10 @@ function summarizeCompletionError(error: unknown): CompletionErrorSummary {
     type: stringField(record, 'type') ?? stringField(data, 'type') ?? stringField(cause, 'type'),
     isRetryable: booleanField(record, 'isRetryable') ?? booleanField(cause, 'isRetryable'),
     responseBodySnippet: snippet(
-      stringField(record, 'responseBody')
+      stringField(record, 'responseBodySnippet')
+      ?? stringField(data, 'responseBodySnippet')
+      ?? stringField(cause, 'responseBodySnippet')
+      ?? stringField(record, 'responseBody')
       ?? stringField(data, 'responseBody')
       ?? stringField(cause, 'responseBody'),
     ),
@@ -822,7 +829,7 @@ export async function handleProxyRequest(request: Request, env: ProxyEnv): Promi
     let responsePayload: ProxyCompletionResponse;
     let responseMetadata: Pick<
       TransportResult,
-      'usage' | 'finishReason' | 'sources' | 'stepCount' | 'toolCallCount'
+      'usage' | 'finishReason' | 'sources' | 'search' | 'stepCount' | 'toolCallCount'
     >;
 
     if (payload.structured && transport.generateStructured) {
@@ -878,6 +885,7 @@ export async function handleProxyRequest(request: Request, env: ProxyEnv): Promi
                   result: {
                     usage: value.usage,
                     finishReason: value.finishReason,
+                    search: value.search,
                     stepCount: value.stepCount,
                     toolCallCount: value.toolCallCount,
                   },

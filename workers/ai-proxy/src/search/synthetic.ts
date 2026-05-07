@@ -14,6 +14,21 @@ export const SYNTHETIC_SEARCH_MAX_RESPONSE_CHARS = 100_000;
 export const SYNTHETIC_SEARCH_MAX_ERROR_CHARS = 1_000;
 
 const SYNTHETIC_SEARCH_DEFAULT_BASE_URL = 'https://api.synthetic.new/openai/v1';
+const REDACTED_RESPONSE_VALUE = '[redacted]';
+const SAFE_RESPONSE_SNIPPET_KEYS = new Set([
+  'code',
+  'detail',
+  'details',
+  'error',
+  'errors',
+  'message',
+  'name',
+  'reason',
+  'status',
+  'statusCode',
+  'status_code',
+  'type',
+]);
 const textDecoder = new TextDecoder();
 
 const syntheticSearchResultSchema = z.object({
@@ -263,5 +278,40 @@ function buildResponse(
 
 function sanitizeResponseSnippet(responseText: string, apiKey: string): string {
   const redacted = apiKey ? responseText.replaceAll(apiKey, '[REDACTED]') : responseText;
-  return redacted.slice(0, SYNTHETIC_SEARCH_MAX_ERROR_CHARS);
+  try {
+    const parsed: unknown = JSON.parse(redacted);
+    return JSON.stringify(redactResponseValue(parsed)).slice(0, SYNTHETIC_SEARCH_MAX_ERROR_CHARS);
+  } catch {
+    return REDACTED_RESPONSE_VALUE;
+  }
+}
+
+function redactResponseValue(value: unknown, depth = 0): unknown {
+  if (value === null || typeof value === 'number' || typeof value === 'boolean') {
+    return value;
+  }
+
+  if (typeof value === 'string') {
+    return REDACTED_RESPONSE_VALUE;
+  }
+
+  if (Array.isArray(value)) {
+    return value.length > 0 ? [REDACTED_RESPONSE_VALUE] : [];
+  }
+
+  if (typeof value === 'object') {
+    if (depth >= 2) {
+      return REDACTED_RESPONSE_VALUE;
+    }
+
+    const redactedObject: Record<string, unknown> = {};
+    for (const [key, nestedValue] of Object.entries(value).slice(0, 20)) {
+      if (SAFE_RESPONSE_SNIPPET_KEYS.has(key)) {
+        redactedObject[key] = redactResponseValue(nestedValue, depth + 1);
+      }
+    }
+    return redactedObject;
+  }
+
+  return REDACTED_RESPONSE_VALUE;
 }

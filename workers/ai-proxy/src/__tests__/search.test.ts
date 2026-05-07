@@ -152,21 +152,44 @@ describe('SyntheticSearchAdapter', () => {
 
   it('throws sanitized WebSearchError for non-2xx responses', async () => {
     const fetchImpl = createFetch(new Response(
-      JSON.stringify({ error: 'bad synthetic-key failure' }),
+      JSON.stringify({
+        error: 'bad synthetic-key failure',
+        query: 'private query Swift URLSession caching',
+        private_query_Swift_URLSession_caching: 'private key value',
+        results: [{
+          title: 'Private Source Title',
+          text: 'Private source snippet',
+        }],
+      }),
       { status: 401, headers: { 'Content-Type': 'application/json' } },
     ));
     const adapter = new SyntheticSearchAdapter(fetchImpl);
 
-    await expect(adapter.search({
-      apiKey: 'synthetic-key',
-      baseURL: 'https://api.synthetic.new/openai/v1',
-      query: 'Swift URLSession caching',
-    })).rejects.toMatchObject({
+    let caughtError: unknown;
+    try {
+      await adapter.search({
+        apiKey: 'synthetic-key',
+        baseURL: 'https://api.synthetic.new/openai/v1',
+        query: 'Swift URLSession caching',
+      });
+    } catch (error) {
+      caughtError = error;
+    }
+
+    expect(caughtError).toMatchObject({
       name: 'WebSearchError',
       provider: 'synthetic',
       status: 401,
-      responseBodySnippet: '{"error":"bad [REDACTED] failure"}',
+      responseBodySnippet: '{"error":"[redacted]"}',
     });
+    const snippet = caughtError instanceof WebSearchError
+      ? caughtError.responseBodySnippet
+      : undefined;
+    expect(snippet).not.toContain('synthetic-key');
+    expect(snippet).not.toContain('Private Source Title');
+    expect(snippet).not.toContain('Private source snippet');
+    expect(snippet).not.toContain('private query');
+    expect(snippet).not.toContain('private_query_Swift_URLSession_caching');
   });
 
   it('throws WebSearchError for malformed response JSON', async () => {
