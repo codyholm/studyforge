@@ -60,20 +60,30 @@ export type SourceVerifyFailureReason =
   | 'too-large'
   | 'unsafe-url';
 
-export interface SourceVerifySuccessResult extends SourceVerifySource {
-  ok: true;
+export interface SourceVerifiedMetadata {
+  status: 'verified';
   finalUrl: string;
   fetchedTitle?: string;
   contentType?: string;
   textPreviewChars: number;
-  relatedVerifiedSourceIds: string[];
 }
 
-export interface SourceVerifyFailureResult extends SourceVerifySource {
-  ok: false;
+export interface SourceVerifyFailure extends SourceVerifySource {
   reason: SourceVerifyFailureReason;
   message: string;
   relatedVerifiedSourceIds: string[];
+}
+
+export interface SourceVerifySuccessResult {
+  sourceId: string;
+  ok: true;
+  verified: SourceVerifiedMetadata;
+}
+
+export interface SourceVerifyFailureResult {
+  sourceId: string;
+  ok: false;
+  failure: SourceVerifyFailure;
 }
 
 export type SourceVerifyResult = SourceVerifySuccessResult | SourceVerifyFailureResult;

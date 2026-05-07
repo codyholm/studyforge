@@ -28,13 +28,16 @@ function failure(
 ): SourceVerifyResult {
   return {
     sourceId: source.sourceId,
-    url: source.url,
-    ...(source.title ? { title: source.title } : {}),
-    origin: source.origin,
     ok: false,
-    reason,
-    message,
-    relatedVerifiedSourceIds: [],
+    failure: {
+      sourceId: source.sourceId,
+      url: source.url,
+      ...(source.title ? { title: source.title } : {}),
+      origin: source.origin,
+      reason,
+      message,
+      relatedVerifiedSourceIds: [],
+    },
   };
 }
 
@@ -153,7 +156,7 @@ async function fetchWithManualRedirects(rawUrl: string): Promise<
   return { ok: false, reason: 'unreachable', message: 'Too many redirects.' };
 }
 
-async function verifyOneSource(source: SourceVerifyRequest['sources'][number]): Promise<SourceVerifyResult> {
+async function verifyOneSourceUnsafe(source: SourceVerifyRequest['sources'][number]): Promise<SourceVerifyResult> {
   if (classifyUnsafeSourceUrl(source.url)) {
     return failure(source, 'unsafe-url', 'URL is not safe to fetch.');
   }
@@ -190,16 +193,23 @@ async function verifyOneSource(source: SourceVerifyRequest['sources'][number]): 
 
   return {
     sourceId: source.sourceId,
-    url: source.url,
-    ...(source.title ? { title: source.title } : {}),
-    origin: source.origin,
     ok: true,
-    finalUrl,
-    ...(fetchedTitle ? { fetchedTitle } : {}),
-    ...(contentType ? { contentType } : {}),
-    textPreviewChars: readableText.length,
-    relatedVerifiedSourceIds: [],
+    verified: {
+      status: 'verified',
+      finalUrl,
+      ...(fetchedTitle ? { fetchedTitle } : {}),
+      ...(contentType ? { contentType } : {}),
+      textPreviewChars: readableText.length,
+    },
   };
+}
+
+async function verifyOneSource(source: SourceVerifyRequest['sources'][number]): Promise<SourceVerifyResult> {
+  try {
+    return await verifyOneSourceUnsafe(source);
+  } catch {
+    return failure(source, 'unreachable', 'Source could not be verified.');
+  }
 }
 
 export async function verifySourceUrls(request: SourceVerifyRequest): Promise<SourceVerifyResponse> {

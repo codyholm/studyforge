@@ -35,6 +35,10 @@ const MAX_BODY_CHARS = AI_BUDGETS.proxyRequestBodyMaxChars;
 const MAX_BASE64_CHARS = 14_000_000;
 const MAX_FETCHED_RESPONSE_BYTES = 2 * 1024 * 1024;
 const MAX_SOURCE_VERIFY_SOURCES = 25;
+const MAX_SOURCE_VERIFY_BODY_CHARS = 64 * 1024;
+const MAX_SOURCE_VERIFY_SOURCE_ID_CHARS = 128;
+const MAX_SOURCE_VERIFY_URL_CHARS = 2_048;
+const MAX_SOURCE_VERIFY_TITLE_CHARS = 500;
 
 const vercelAI = new VercelAITransport();
 const fetchFallback = new FetchTransport();
@@ -168,15 +172,48 @@ function normalizeSourceVerifyPayload(value: unknown): SourceVerifyRequest | nul
       return null;
     }
 
+    const sourceId = candidate.sourceId.trim();
+    const sourceUrl = candidate.url.trim();
+    const title = candidate.title?.trim();
+    if (
+      sourceId.length > MAX_SOURCE_VERIFY_SOURCE_ID_CHARS
+      || sourceUrl.length > MAX_SOURCE_VERIFY_URL_CHARS
+      || (title !== undefined && title.length > MAX_SOURCE_VERIFY_TITLE_CHARS)
+    ) {
+      return null;
+    }
+
     normalizedSources.push({
-      sourceId: candidate.sourceId.trim(),
-      url: candidate.url.trim(),
-      ...(candidate.title?.trim() ? { title: candidate.title.trim() } : {}),
+      sourceId,
+      url: sourceUrl,
+      ...(title ? { title } : {}),
       origin: candidate.origin,
     });
   }
 
   return { sources: normalizedSources };
+}
+
+function hasOversizedSourceVerifyField(value: unknown): boolean {
+  if (!value || typeof value !== 'object') {
+    return false;
+  }
+
+  const sources = (value as { sources?: unknown }).sources;
+  if (!Array.isArray(sources)) {
+    return false;
+  }
+
+  return sources.some((source) => {
+    if (!source || typeof source !== 'object') {
+      return false;
+    }
+
+    const candidate = source as Record<string, unknown>;
+    return (typeof candidate.sourceId === 'string' && candidate.sourceId.trim().length > MAX_SOURCE_VERIFY_SOURCE_ID_CHARS)
+      || (typeof candidate.url === 'string' && candidate.url.trim().length > MAX_SOURCE_VERIFY_URL_CHARS)
+      || (typeof candidate.title === 'string' && candidate.title.trim().length > MAX_SOURCE_VERIFY_TITLE_CHARS);
+  });
 }
 
 function selectTransport(env: ProxyEnv): Transport {
@@ -774,11 +811,29 @@ function extractDocxText(bytes: Uint8Array): string {
 }
 
 async function readSourceVerifyPayload(request: Request): Promise<SourceVerifyRequest | Response> {
+  const contentLengthHeader = request.headers.get('content-length');
+  if (contentLengthHeader) {
+    const contentLength = Number.parseInt(contentLengthHeader, 10);
+    if (Number.isFinite(contentLength) && contentLength > MAX_SOURCE_VERIFY_BODY_CHARS) {
+      return json(413, { error: 'Source verification body too large' });
+    }
+  }
+
+  const bodyText = await request.text();
+  if (bodyText.length > MAX_SOURCE_VERIFY_BODY_CHARS) {
+    return json(413, { error: 'Source verification body too large' });
+  }
+
   let body: unknown;
   try {
-    body = await request.json();
+    body = JSON.parse(bodyText);
   } catch {
     return json(400, { error: 'Body must be valid JSON' });
+  }
+
+  const fieldSizeError = hasOversizedSourceVerifyField(body);
+  if (fieldSizeError) {
+    return json(400, { error: 'Source verification field too large' });
   }
 
   const payload = normalizeSourceVerifyPayload(body);
@@ -788,6 +843,16 @@ async function readSourceVerifyPayload(request: Request): Promise<SourceVerifyRe
 
   if (payload.sources.length > MAX_SOURCE_VERIFY_SOURCES) {
     return json(400, { error: 'At most 25 sources can be verified at once' });
+  }
+
+  for (const source of payload.sources) {
+    if (
+      source.sourceId.length > MAX_SOURCE_VERIFY_SOURCE_ID_CHARS
+      || source.url.length > MAX_SOURCE_VERIFY_URL_CHARS
+      || (source.title !== undefined && source.title.length > MAX_SOURCE_VERIFY_TITLE_CHARS)
+    ) {
+      return json(400, { error: 'Source verification field too large' });
+    }
   }
 
   return payload;

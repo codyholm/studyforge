@@ -235,6 +235,20 @@ function createSourceVerifyRequest(options: {
   });
 }
 
+function createRawSourceVerifyRequest(body: string): Request {
+  return new Request('http://localhost:8787/v1/source/verify', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: 'Bearer secret123',
+      'X-Device-ID': 'test-device',
+      'X-Auth-Type': 'byok',
+      'X-BYOK-Key': 'test-api-key',
+    },
+    body,
+  });
+}
+
 describe('handleProxyRequest', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
@@ -602,16 +616,16 @@ describe('handleProxyRequest', () => {
       expect(body.results).toHaveLength(1);
       expect(body.results[0]).toMatchObject({
         sourceId: 'source-1',
-        url: 'https://example.com/article',
-        title: 'Provided title',
-        origin: 'user',
         ok: true,
-        finalUrl: 'https://example.com/article',
-        fetchedTitle: 'Readable & Public',
-        contentType: 'text/html; charset=utf-8',
-        relatedVerifiedSourceIds: [],
+        verified: {
+          status: 'verified',
+          finalUrl: 'https://example.com/article',
+          fetchedTitle: 'Readable & Public',
+          contentType: 'text/html; charset=utf-8',
+        },
       });
-      expect(body.results[0].textPreviewChars).toBeGreaterThanOrEqual(500);
+      expect(body.results[0]).not.toHaveProperty('finalUrl');
+      expect((body.results[0].verified as Record<string, unknown>).textPreviewChars).toBeGreaterThanOrEqual(500);
     });
 
     it('rejects a private unsafe URL without calling fetch', async () => {
@@ -636,9 +650,15 @@ describe('handleProxyRequest', () => {
       expect(body.results[0]).toMatchObject({
         sourceId: 'private-source',
         ok: false,
-        reason: 'unsafe-url',
-        relatedVerifiedSourceIds: [],
+        failure: {
+          sourceId: 'private-source',
+          url: 'http://127.0.0.1/secrets',
+          origin: 'user',
+          reason: 'unsafe-url',
+          relatedVerifiedSourceIds: [],
+        },
       });
+      expect(body.results[0]).not.toHaveProperty('reason');
     });
 
     it('rejects an unsafe redirect target', async () => {
@@ -660,8 +680,14 @@ describe('handleProxyRequest', () => {
       expect(body.results[0]).toMatchObject({
         sourceId: 'source-1',
         ok: false,
-        reason: 'unsafe-url',
-        relatedVerifiedSourceIds: [],
+        failure: {
+          sourceId: 'source-1',
+          url: 'https://example.com/article',
+          title: 'Provided title',
+          origin: 'user',
+          reason: 'unsafe-url',
+          relatedVerifiedSourceIds: [],
+        },
       });
     });
 
@@ -693,12 +719,21 @@ describe('handleProxyRequest', () => {
 
       expect(res.status).toBe(200);
       expect(body.results).toHaveLength(2);
-      expect(body.results[0]).toMatchObject({ sourceId: 'good', ok: true, finalUrl: 'https://example.com/good' });
+      expect(body.results[0]).toMatchObject({
+        sourceId: 'good',
+        ok: true,
+        verified: { status: 'verified', finalUrl: 'https://example.com/good' },
+      });
       expect(body.results[1]).toMatchObject({
         sourceId: 'missing',
         ok: false,
-        reason: 'unreachable',
-        relatedVerifiedSourceIds: [],
+        failure: {
+          sourceId: 'missing',
+          url: 'https://example.com/missing',
+          origin: 'research',
+          reason: 'unreachable',
+          relatedVerifiedSourceIds: [],
+        },
       });
     });
 
@@ -719,6 +754,77 @@ describe('handleProxyRequest', () => {
       expect(res.status).toBe(400);
       expect(body.error).toBe('At most 25 sources can be verified at once');
       expect(fetchSpy).not.toHaveBeenCalled();
+    });
+
+    it('returns 400 when source verification fields exceed explicit limits', async () => {
+      const fetchSpy = vi.spyOn(globalThis, 'fetch');
+      const res = await handleProxyRequest(
+        createSourceVerifyRequest({
+          body: {
+            sources: [{
+              sourceId: 'oversized-title',
+              url: 'https://example.com/article',
+              title: 'x'.repeat(501),
+              origin: 'user',
+            }],
+          },
+        }),
+        { ...defaultEnv, APP_SECRET: 'secret123' },
+      );
+      const body = await res.json() as { error: string };
+
+      expect(res.status).toBe(400);
+      expect(body.error).toBe('Source verification field too large');
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(rateLimit.checkSourceVerificationRateLimit).not.toHaveBeenCalled();
+    });
+
+    it('returns 413 when the source verification request body is too large', async () => {
+      const fetchSpy = vi.spyOn(globalThis, 'fetch');
+      const res = await handleProxyRequest(
+        createRawSourceVerifyRequest('x'.repeat(65_537)),
+        { ...defaultEnv, APP_SECRET: 'secret123' },
+      );
+      const body = await res.json() as { error: string };
+
+      expect(res.status).toBe(413);
+      expect(body.error).toBe('Source verification body too large');
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(rateLimit.checkSourceVerificationRateLimit).not.toHaveBeenCalled();
+    });
+
+    it('returns a per-source failure when response body reading throws', async () => {
+      vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+        new Response(
+          new ReadableStream({
+            pull() {
+              throw new Error('reader failed');
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'text/html' } },
+        ),
+      );
+
+      const res = await handleProxyRequest(
+        createSourceVerifyRequest(),
+        { ...defaultEnv, APP_SECRET: 'secret123' },
+      );
+      const body = await res.json() as { results: Array<Record<string, unknown>> };
+
+      expect(res.status).toBe(200);
+      expect(body.results).toHaveLength(1);
+      expect(body.results[0]).toMatchObject({
+        sourceId: 'source-1',
+        ok: false,
+        failure: {
+          sourceId: 'source-1',
+          url: 'https://example.com/article',
+          title: 'Provided title',
+          origin: 'user',
+          reason: 'unreachable',
+          relatedVerifiedSourceIds: [],
+        },
+      });
     });
 
     it('returns 429 when source verification utility throttling rejects the request', async () => {
