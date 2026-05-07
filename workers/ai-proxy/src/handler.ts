@@ -1,4 +1,10 @@
-import { checkRateLimit, enterActiveRequest, leaveActiveRequest, recordUsage } from './rate-limit.js';
+import {
+  checkRateLimit,
+  checkSourceVerificationRateLimit,
+  enterActiveRequest,
+  leaveActiveRequest,
+  recordUsage,
+} from './rate-limit.js';
 import { strFromU8, unzipSync } from 'fflate';
 import { resolveProviderRoute } from './providers.js';
 import { VercelAITransport } from './transports/vercel-ai.js';
@@ -10,8 +16,10 @@ import type {
   ProxyCompletionRequest,
   ProxyCompletionResponse,
   ProxyEnv,
+  SourceVerifyRequest,
 } from './types.js';
 import { AI_BUDGETS } from './budgets.js';
+import { verifySourceUrls } from './source-utils.js';
 
 interface IdempotencyEntry {
   hash: string;
@@ -26,6 +34,7 @@ const IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_BODY_CHARS = AI_BUDGETS.proxyRequestBodyMaxChars;
 const MAX_BASE64_CHARS = 14_000_000;
 const MAX_FETCHED_RESPONSE_BYTES = 2 * 1024 * 1024;
+const MAX_SOURCE_VERIFY_SOURCES = 25;
 
 const vercelAI = new VercelAITransport();
 const fetchFallback = new FetchTransport();
@@ -129,6 +138,45 @@ function normalizePayload(value: unknown): ProxyCompletionRequest | null {
   }
 
   return payload as ProxyCompletionRequest;
+}
+
+function normalizeSourceVerifyPayload(value: unknown): SourceVerifyRequest | null {
+  if (!value || typeof value !== 'object') {
+    return null;
+  }
+
+  const sources = (value as { sources?: unknown }).sources;
+  if (!Array.isArray(sources)) {
+    return null;
+  }
+
+  const normalizedSources: SourceVerifyRequest['sources'] = [];
+  for (const source of sources) {
+    if (!source || typeof source !== 'object') {
+      return null;
+    }
+
+    const candidate = source as Record<string, unknown>;
+    if (
+      typeof candidate.sourceId !== 'string'
+      || !candidate.sourceId.trim()
+      || typeof candidate.url !== 'string'
+      || !candidate.url.trim()
+      || (candidate.origin !== 'user' && candidate.origin !== 'research')
+      || (candidate.title !== undefined && typeof candidate.title !== 'string')
+    ) {
+      return null;
+    }
+
+    normalizedSources.push({
+      sourceId: candidate.sourceId.trim(),
+      url: candidate.url.trim(),
+      ...(candidate.title?.trim() ? { title: candidate.title.trim() } : {}),
+      origin: candidate.origin,
+    });
+  }
+
+  return { sources: normalizedSources };
 }
 
 function selectTransport(env: ProxyEnv): Transport {
@@ -597,6 +645,36 @@ async function enforceRequestAccess(request: Request, env: ProxyEnv): Promise<Re
   return context;
 }
 
+function authenticateSourceVerificationRequest(request: Request, env: ProxyEnv): RequestContext | Response {
+  const authError = authenticateAppRequest(request, env);
+  if (authError) {
+    return authError;
+  }
+
+  return getRequestContext(request);
+}
+
+async function throttleSourceVerificationRequest(context: RequestContext, env: ProxyEnv): Promise<Response | null> {
+  const rateCheck = await checkSourceVerificationRateLimit(
+    context.deviceId,
+    context.authType,
+    env.RATE_LIMIT,
+    context.clientIp,
+  );
+  if (!rateCheck.allowed) {
+    return json(
+      429,
+      {
+        error: 'Rate limited',
+        details: rateCheck.reason,
+      },
+      rateCheck.retryAfterSeconds ? { 'Retry-After': String(rateCheck.retryAfterSeconds) } : undefined,
+    );
+  }
+
+  return null;
+}
+
 async function recordRequestUsage(context: RequestContext, env: ProxyEnv): Promise<void> {
   if (context.adminBypass) {
     return;
@@ -693,6 +771,26 @@ function extractDocxText(bytes: Uint8Array): string {
     .replace(/ *\n */g, '\n')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
+}
+
+async function readSourceVerifyPayload(request: Request): Promise<SourceVerifyRequest | Response> {
+  let body: unknown;
+  try {
+    body = await request.json();
+  } catch {
+    return json(400, { error: 'Body must be valid JSON' });
+  }
+
+  const payload = normalizeSourceVerifyPayload(body);
+  if (!payload) {
+    return json(400, { error: 'Malformed source verification payload' });
+  }
+
+  if (payload.sources.length > MAX_SOURCE_VERIFY_SOURCES) {
+    return json(400, { error: 'At most 25 sources can be verified at once' });
+  }
+
+  return payload;
 }
 
 async function handleScrape(request: Request): Promise<Response> {
@@ -840,8 +938,28 @@ export async function handleProxyRequest(request: Request, env: ProxyEnv): Promi
     && url.pathname !== '/chat/completions'
     && url.pathname !== '/v1/scrape'
     && url.pathname !== '/v1/parse'
+    && url.pathname !== '/v1/source/verify'
   ) {
     return json(404, { error: 'Not found' });
+  }
+
+  if (url.pathname === '/v1/source/verify') {
+    const sourceAccess = authenticateSourceVerificationRequest(request, env);
+    if (sourceAccess instanceof Response) {
+      return sourceAccess;
+    }
+
+    const sourcePayload = await readSourceVerifyPayload(request);
+    if (sourcePayload instanceof Response) {
+      return sourcePayload;
+    }
+
+    const sourceThrottle = await throttleSourceVerificationRequest(sourceAccess, env);
+    if (sourceThrottle) {
+      return sourceThrottle;
+    }
+
+    return json(200, await verifySourceUrls(sourcePayload));
   }
 
   const access = await enforceRequestAccess(request, env);

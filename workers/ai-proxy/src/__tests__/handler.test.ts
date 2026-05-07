@@ -118,6 +118,7 @@ vi.mock('../transports/fetch.js', () => ({
 
 vi.mock('../rate-limit.js', () => ({
   checkRateLimit: vi.fn().mockResolvedValue({ allowed: true }),
+  checkSourceVerificationRateLimit: vi.fn().mockResolvedValue({ allowed: true }),
   enterActiveRequest: vi.fn().mockReturnValue(true),
   leaveActiveRequest: vi.fn(),
   recordUsage: vi.fn(),
@@ -212,10 +213,34 @@ const defaultEnv: ProxyEnv = {
   SYNTHETIC_API_KEY: 'proxy-key',
 };
 
+function readableWords(count: number): string {
+  return Array.from({ length: count }, (_, index) => `verification-word-${index}`).join(' ');
+}
+
+function createSourceVerifyRequest(options: {
+  headers?: Record<string, string>;
+  body?: unknown;
+} = {}): Request {
+  return createRequest({
+    path: '/v1/source/verify',
+    headers: { Authorization: 'Bearer secret123', ...options.headers },
+    body: options.body ?? {
+      sources: [{
+        sourceId: 'source-1',
+        url: 'https://example.com/article',
+        title: 'Provided title',
+        origin: 'user',
+      }],
+    },
+  });
+}
+
 describe('handleProxyRequest', () => {
   beforeEach(() => {
+    vi.restoreAllMocks();
     vi.clearAllMocks();
     vi.mocked(rateLimit.checkRateLimit).mockResolvedValue({ allowed: true });
+    vi.mocked(rateLimit.checkSourceVerificationRateLimit).mockResolvedValue({ allowed: true });
     vi.mocked(rateLimit.enterActiveRequest).mockReturnValue(true);
   });
 
@@ -545,6 +570,203 @@ describe('handleProxyRequest', () => {
       const res = await handleProxyRequest(req, defaultEnv);
 
       expect(res.status).toBe(405);
+    });
+  });
+
+  describe('source verification endpoint', () => {
+    it('verifies a mocked public readable URL', async () => {
+      const readable = readableWords(90);
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+        new Response(
+          `<html><head><title>Readable &amp; Public</title></head><body><main>${readable}</main></body></html>`,
+          {
+            status: 200,
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          },
+        ),
+      );
+
+      const res = await handleProxyRequest(
+        createSourceVerifyRequest(),
+        { ...defaultEnv, APP_SECRET: 'secret123' },
+      );
+      const body = await res.json() as { results: Array<Record<string, unknown>> };
+
+      expect(res.status).toBe(200);
+      expect(fetchSpy).toHaveBeenCalledWith('https://example.com/article', expect.objectContaining({
+        redirect: 'manual',
+        headers: expect.objectContaining({
+          'User-Agent': expect.stringContaining('StudyForge'),
+        }),
+      }));
+      expect(body.results).toHaveLength(1);
+      expect(body.results[0]).toMatchObject({
+        sourceId: 'source-1',
+        url: 'https://example.com/article',
+        title: 'Provided title',
+        origin: 'user',
+        ok: true,
+        finalUrl: 'https://example.com/article',
+        fetchedTitle: 'Readable & Public',
+        contentType: 'text/html; charset=utf-8',
+        relatedVerifiedSourceIds: [],
+      });
+      expect(body.results[0].textPreviewChars).toBeGreaterThanOrEqual(500);
+    });
+
+    it('rejects a private unsafe URL without calling fetch', async () => {
+      const fetchSpy = vi.spyOn(globalThis, 'fetch');
+
+      const res = await handleProxyRequest(
+        createSourceVerifyRequest({
+          body: {
+            sources: [{
+              sourceId: 'private-source',
+              url: 'http://127.0.0.1/secrets',
+              origin: 'user',
+            }],
+          },
+        }),
+        { ...defaultEnv, APP_SECRET: 'secret123' },
+      );
+      const body = await res.json() as { results: Array<Record<string, unknown>> };
+
+      expect(res.status).toBe(200);
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(body.results[0]).toMatchObject({
+        sourceId: 'private-source',
+        ok: false,
+        reason: 'unsafe-url',
+        relatedVerifiedSourceIds: [],
+      });
+    });
+
+    it('rejects an unsafe redirect target', async () => {
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+        new Response(null, {
+          status: 302,
+          headers: { Location: 'http://127.0.0.1/internal' },
+        }),
+      );
+
+      const res = await handleProxyRequest(
+        createSourceVerifyRequest(),
+        { ...defaultEnv, APP_SECRET: 'secret123' },
+      );
+      const body = await res.json() as { results: Array<Record<string, unknown>> };
+
+      expect(res.status).toBe(200);
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(body.results[0]).toMatchObject({
+        sourceId: 'source-1',
+        ok: false,
+        reason: 'unsafe-url',
+        relatedVerifiedSourceIds: [],
+      });
+    });
+
+    it('returns mixed success and failure results in one batch', async () => {
+      const readable = readableWords(90);
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        if (url === 'https://example.com/good') {
+          return new Response(`<html><title>Good Source</title><body>${readable}</body></html>`, {
+            status: 200,
+            headers: { 'content-type': 'text/html' },
+          });
+        }
+        return new Response('Not found', { status: 404, headers: { 'content-type': 'text/plain' } });
+      });
+
+      const res = await handleProxyRequest(
+        createSourceVerifyRequest({
+          body: {
+            sources: [
+              { sourceId: 'good', url: 'https://example.com/good', origin: 'research' },
+              { sourceId: 'missing', url: 'https://example.com/missing', origin: 'research' },
+            ],
+          },
+        }),
+        { ...defaultEnv, APP_SECRET: 'secret123' },
+      );
+      const body = await res.json() as { results: Array<Record<string, unknown>> };
+
+      expect(res.status).toBe(200);
+      expect(body.results).toHaveLength(2);
+      expect(body.results[0]).toMatchObject({ sourceId: 'good', ok: true, finalUrl: 'https://example.com/good' });
+      expect(body.results[1]).toMatchObject({
+        sourceId: 'missing',
+        ok: false,
+        reason: 'unreachable',
+        relatedVerifiedSourceIds: [],
+      });
+    });
+
+    it('returns 400 when the request contains more than 25 URL sources', async () => {
+      const sources = Array.from({ length: 26 }, (_, index) => ({
+        sourceId: `source-${index}`,
+        url: `https://example.com/${index}`,
+        origin: 'user',
+      }));
+      const fetchSpy = vi.spyOn(globalThis, 'fetch');
+
+      const res = await handleProxyRequest(
+        createSourceVerifyRequest({ body: { sources } }),
+        { ...defaultEnv, APP_SECRET: 'secret123' },
+      );
+      const body = await res.json() as { error: string };
+
+      expect(res.status).toBe(400);
+      expect(body.error).toBe('At most 25 sources can be verified at once');
+      expect(fetchSpy).not.toHaveBeenCalled();
+    });
+
+    it('returns 429 when source verification utility throttling rejects the request', async () => {
+      const fetchSpy = vi.spyOn(globalThis, 'fetch');
+      vi.mocked(rateLimit.checkSourceVerificationRateLimit).mockResolvedValueOnce({
+        allowed: false,
+        reason: 'Source verification limit exceeded.',
+        retryAfterSeconds: 37,
+      });
+
+      const res = await handleProxyRequest(
+        createSourceVerifyRequest(),
+        { ...defaultEnv, APP_SECRET: 'secret123' },
+      );
+      const body = await res.json() as Record<string, unknown>;
+
+      expect(res.status).toBe(429);
+      expect(res.headers.get('Retry-After')).toBe('37');
+      expect(body).toMatchObject({
+        error: 'Rate limited',
+        details: 'Source verification limit exceeded.',
+      });
+      expect(fetchSpy).not.toHaveBeenCalled();
+    });
+
+    it('does not call generation quota helpers for /v1/source/verify', async () => {
+      const readable = readableWords(90);
+      vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+        new Response(`<html><title>Quota Proof</title><body>${readable}</body></html>`, {
+          status: 200,
+          headers: { 'content-type': 'text/html' },
+        }),
+      );
+
+      const res = await handleProxyRequest(
+        createSourceVerifyRequest(),
+        { ...defaultEnv, APP_SECRET: 'secret123' },
+      );
+
+      expect(res.status).toBe(200);
+      expect(rateLimit.checkSourceVerificationRateLimit).toHaveBeenCalledWith(
+        'test-device',
+        'byok',
+        undefined,
+        undefined,
+      );
+      expect(rateLimit.checkRateLimit).not.toHaveBeenCalled();
+      expect(rateLimit.recordUsage).not.toHaveBeenCalled();
     });
   });
 
