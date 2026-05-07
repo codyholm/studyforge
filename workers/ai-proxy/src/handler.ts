@@ -35,7 +35,7 @@ const MAX_BODY_CHARS = AI_BUDGETS.proxyRequestBodyMaxChars;
 const MAX_BASE64_CHARS = 14_000_000;
 const MAX_FETCHED_RESPONSE_BYTES = 2 * 1024 * 1024;
 const MAX_SOURCE_VERIFY_SOURCES = 25;
-const MAX_SOURCE_VERIFY_BODY_CHARS = 64 * 1024;
+const MAX_SOURCE_VERIFY_BODY_BYTES = 64 * 1024;
 const MAX_SOURCE_VERIFY_SOURCE_ID_CHARS = 128;
 const MAX_SOURCE_VERIFY_URL_CHARS = 2_048;
 const MAX_SOURCE_VERIFY_TITLE_CHARS = 500;
@@ -810,18 +810,64 @@ function extractDocxText(bytes: Uint8Array): string {
     .trim();
 }
 
-async function readSourceVerifyPayload(request: Request): Promise<SourceVerifyRequest | Response> {
+async function readRequestTextWithByteLimit(
+  request: Request,
+  maxBytes: number,
+  errorMessage: string,
+): Promise<string | Response> {
   const contentLengthHeader = request.headers.get('content-length');
   if (contentLengthHeader) {
     const contentLength = Number.parseInt(contentLengthHeader, 10);
-    if (Number.isFinite(contentLength) && contentLength > MAX_SOURCE_VERIFY_BODY_CHARS) {
-      return json(413, { error: 'Source verification body too large' });
+    if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+      return json(413, { error: errorMessage });
     }
   }
 
-  const bodyText = await request.text();
-  if (bodyText.length > MAX_SOURCE_VERIFY_BODY_CHARS) {
-    return json(413, { error: 'Source verification body too large' });
+  if (!request.body) {
+    return '';
+  }
+
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) {
+      break;
+    }
+
+    if (!value || value.byteLength === 0) {
+      continue;
+    }
+
+    if (totalBytes + value.byteLength > maxBytes) {
+      await reader.cancel().catch(() => undefined);
+      return json(413, { error: errorMessage });
+    }
+
+    chunks.push(value);
+    totalBytes += value.byteLength;
+  }
+
+  const bytes = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+
+  return new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+}
+
+async function readSourceVerifyPayload(request: Request): Promise<SourceVerifyRequest | Response> {
+  const bodyText = await readRequestTextWithByteLimit(
+    request,
+    MAX_SOURCE_VERIFY_BODY_BYTES,
+    'Source verification body too large',
+  );
+  if (bodyText instanceof Response) {
+    return bodyText;
   }
 
   let body: unknown;

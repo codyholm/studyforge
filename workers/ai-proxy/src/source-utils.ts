@@ -14,6 +14,7 @@ import type {
 
 const MAX_REDIRECT_HOPS = 5;
 const VERIFY_PREFIX_BYTES = 64 * 1024;
+const MAX_VERIFY_RESPONSE_BYTES = 10 * 1024 * 1024;
 const SOURCE_VERIFIER_USER_AGENT = 'StudyForge Source Verifier/1.0 (+https://studyforge.app)';
 const ACCEPTED_CONTENT_TYPES = new Set([
   'text/html',
@@ -64,6 +65,16 @@ function contentTypeValue(response: Response): string | undefined {
 
 function contentTypeBase(contentType: string | undefined): string {
   return contentType?.split(';')[0]?.trim().toLowerCase() ?? '';
+}
+
+function hasExcessiveDeclaredSize(response: Response): boolean {
+  const contentLengthHeader = response.headers.get('content-length');
+  if (!contentLengthHeader) {
+    return false;
+  }
+
+  const contentLength = Number.parseInt(contentLengthHeader, 10);
+  return Number.isFinite(contentLength) && contentLength > MAX_VERIFY_RESPONSE_BYTES;
 }
 
 function failureReasonForStatus(status: number): SourceVerifyFailureReason {
@@ -176,6 +187,10 @@ async function verifyOneSourceUnsafe(source: SourceVerifyRequest['sources'][numb
   const baseContentType = contentTypeBase(contentType);
   if (!ACCEPTED_CONTENT_TYPES.has(baseContentType)) {
     return failure(source, 'unsupported-content-type', 'Source content type is not supported.');
+  }
+
+  if (hasExcessiveDeclaredSize(response)) {
+    return failure(source, 'too-large', 'Source response is too large to verify.');
   }
 
   const prefix = await readResponsePrefix(response, VERIFY_PREFIX_BYTES);

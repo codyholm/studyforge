@@ -249,6 +249,23 @@ function createRawSourceVerifyRequest(body: string): Request {
   });
 }
 
+function createStreamingSourceVerifyRequest(body: ReadableStream<Uint8Array>): Request {
+  const init: RequestInit & { duplex: 'half' } = {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: 'Bearer secret123',
+      'X-Device-ID': 'test-device',
+      'X-Auth-Type': 'byok',
+      'X-BYOK-Key': 'test-api-key',
+    },
+    body,
+    duplex: 'half',
+  };
+
+  return new Request('http://localhost:8787/v1/source/verify', init);
+}
+
 describe('handleProxyRequest', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
@@ -791,6 +808,150 @@ describe('handleProxyRequest', () => {
       expect(body.error).toBe('Source verification body too large');
       expect(fetchSpy).not.toHaveBeenCalled();
       expect(rateLimit.checkSourceVerificationRateLimit).not.toHaveBeenCalled();
+    });
+
+    it('stops reading source verification request streams once the byte cap is exceeded', async () => {
+      const fetchSpy = vi.spyOn(globalThis, 'fetch');
+      let pullCount = 0;
+      let canceled = false;
+      const oversizedBody = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          pullCount += 1;
+          if (pullCount > 8) {
+            controller.close();
+            return;
+          }
+
+          controller.enqueue(new Uint8Array(16 * 1024).fill(120));
+        },
+        cancel() {
+          canceled = true;
+        },
+      });
+
+      const res = await handleProxyRequest(
+        createStreamingSourceVerifyRequest(oversizedBody),
+        { ...defaultEnv, APP_SECRET: 'secret123' },
+      );
+      const body = await res.json() as { error: string };
+
+      expect(res.status).toBe(413);
+      expect(body.error).toBe('Source verification body too large');
+      expect(pullCount).toBe(5);
+      expect(canceled).toBe(true);
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(rateLimit.checkSourceVerificationRateLimit).not.toHaveBeenCalled();
+    });
+
+    it('uses the final URL from a safe redirect chain', async () => {
+      const readable = readableWords(90);
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        if (url === 'https://example.com/article') {
+          return new Response(null, {
+            status: 302,
+            headers: { Location: '/redirected' },
+          });
+        }
+        if (url === 'https://example.com/redirected') {
+          return new Response(null, {
+            status: 301,
+            headers: { Location: 'https://www.example.com/final' },
+          });
+        }
+
+        return new Response(`<html><title>Redirected Source</title><body>${readable}</body></html>`, {
+          status: 200,
+          headers: { 'content-type': 'text/html' },
+        });
+      });
+
+      const res = await handleProxyRequest(
+        createSourceVerifyRequest(),
+        { ...defaultEnv, APP_SECRET: 'secret123' },
+      );
+      const body = await res.json() as { results: Array<Record<string, unknown>> };
+
+      expect(res.status).toBe(200);
+      expect(fetchSpy).toHaveBeenCalledTimes(3);
+      expect(fetchSpy).toHaveBeenNthCalledWith(1, 'https://example.com/article', expect.any(Object));
+      expect(fetchSpy).toHaveBeenNthCalledWith(2, 'https://example.com/redirected', expect.any(Object));
+      expect(fetchSpy).toHaveBeenNthCalledWith(3, 'https://www.example.com/final', expect.any(Object));
+      expect(body.results[0]).toMatchObject({
+        sourceId: 'source-1',
+        ok: true,
+        verified: {
+          status: 'verified',
+          finalUrl: 'https://www.example.com/final',
+          fetchedTitle: 'Redirected Source',
+        },
+      });
+    });
+
+    it('returns an unreachable source failure after too many redirects', async () => {
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        const hop = Number(new URL(url).searchParams.get('hop') ?? '0');
+        return new Response(null, {
+          status: 302,
+          headers: { Location: `https://example.com/article?hop=${hop + 1}` },
+        });
+      });
+
+      const res = await handleProxyRequest(
+        createSourceVerifyRequest(),
+        { ...defaultEnv, APP_SECRET: 'secret123' },
+      );
+      const body = await res.json() as { results: Array<Record<string, unknown>> };
+
+      expect(res.status).toBe(200);
+      expect(fetchSpy).toHaveBeenCalledTimes(6);
+      expect(body.results[0]).toMatchObject({
+        sourceId: 'source-1',
+        ok: false,
+        failure: {
+          sourceId: 'source-1',
+          url: 'https://example.com/article',
+          title: 'Provided title',
+          origin: 'user',
+          reason: 'unreachable',
+          message: 'Too many redirects.',
+          relatedVerifiedSourceIds: [],
+        },
+      });
+    });
+
+    it('returns a too-large source failure when the response declares an excessive size', async () => {
+      vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+        new Response('small prefix', {
+          status: 200,
+          headers: {
+            'content-type': 'text/html',
+            'content-length': String((10 * 1024 * 1024) + 1),
+          },
+        }),
+      );
+
+      const res = await handleProxyRequest(
+        createSourceVerifyRequest(),
+        { ...defaultEnv, APP_SECRET: 'secret123' },
+      );
+      const body = await res.json() as { results: Array<Record<string, unknown>> };
+
+      expect(res.status).toBe(200);
+      expect(body.results[0]).toMatchObject({
+        sourceId: 'source-1',
+        ok: false,
+        failure: {
+          sourceId: 'source-1',
+          url: 'https://example.com/article',
+          title: 'Provided title',
+          origin: 'user',
+          reason: 'too-large',
+          message: 'Source response is too large to verify.',
+          relatedVerifiedSourceIds: [],
+        },
+      });
     });
 
     it('returns a per-source failure when response body reading throws', async () => {
