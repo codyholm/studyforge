@@ -6,6 +6,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { AI_BUDGETS } from '../budgets.js';
 import type { TransportRequest } from '../transports/types.js';
 
 // Sentinel objects returned by mock tool factories
@@ -15,21 +16,30 @@ const mockGoogleSearch = { type: 'provider-defined', name: 'google-search' };
 
 // Mock the entire AI SDK
 vi.mock('ai', () => ({
-  generateText: vi.fn().mockImplementation(async (opts: Record<string, unknown>) => ({
-    text: 'sdk response',
-    usage: { inputTokens: 10, outputTokens: 20 },
-    finishReason: 'stop',
-    sources: opts.tools ? [
-      { sourceType: 'url', id: 'src-1', url: 'https://example.com', title: 'Example' },
-    ] : [],
-  })),
+  generateText: vi.fn().mockImplementation(async (opts: Record<string, unknown>) => {
+    const toolCalls = opts.tools ? [{ toolName: 'web_search', toolCallId: 'tool-1' }] : [];
+    return {
+      text: 'sdk response',
+      usage: { inputTokens: 10, outputTokens: 20 },
+      totalUsage: { inputTokens: 15, outputTokens: 25 },
+      finishReason: 'stop',
+      toolCalls,
+      steps: [{ toolCalls }],
+      sources: opts.tools ? [
+        { sourceType: 'url', id: 'src-1', url: 'https://example.com', title: 'Example' },
+      ] : [],
+    };
+  }),
   streamText: vi.fn().mockReturnValue({
     textStream: (async function* () {
       yield 'Hello';
       yield ' World';
     })(),
     usage: Promise.resolve({ inputTokens: 5, outputTokens: 10 }),
+    totalUsage: Promise.resolve({ inputTokens: 7, outputTokens: 14 }),
     finishReason: Promise.resolve('stop'),
+    toolCalls: Promise.resolve([]),
+    steps: Promise.resolve([{ toolCalls: [] }]),
   }),
   generateObject: vi.fn().mockResolvedValue({
     object: { title: 'test', count: 42 },
@@ -93,7 +103,10 @@ describe('VercelAITransport', () => {
         yield ' World';
       })(),
       usage: Promise.resolve({ inputTokens: 5, outputTokens: 10 }),
+      totalUsage: Promise.resolve({ inputTokens: 7, outputTokens: 14 }),
       finishReason: Promise.resolve('stop'),
+      toolCalls: Promise.resolve([]),
+      steps: Promise.resolve([{ toolCalls: [] }]),
     });
     const { VercelAITransport } = await import('../transports/vercel-ai.js');
     transport = new VercelAITransport();
@@ -108,7 +121,7 @@ describe('VercelAITransport', () => {
       const result = await transport.complete(createRequest());
 
       expect(result.content).toBe('sdk response');
-      expect(result.usage).toEqual({ inputTokens: 10, outputTokens: 20 });
+      expect(result.usage).toEqual({ inputTokens: 15, outputTokens: 25 });
       expect(result.finishReason).toBe('stop');
     });
 
@@ -130,10 +143,15 @@ describe('VercelAITransport', () => {
       expect(createOpenAI).toHaveBeenCalledWith({ apiKey: 'test-key' });
     });
 
-    it('falls back to openai-compatible for unknown providers', async () => {
+    it('uses OpenAI-compatible defaults for unknown providers', async () => {
       const { createOpenAICompatible } = await import('@ai-sdk/openai-compatible');
       await transport.complete(createRequest({ providerId: 'synthetic' }));
-      expect(createOpenAICompatible).toHaveBeenCalled();
+      expect(createOpenAICompatible).toHaveBeenCalledWith(
+        expect.objectContaining({
+          name: 'synthetic',
+          transformRequestBody: expect.any(Function),
+        }),
+      );
     });
 
     // --- Web search tool resolution ---
@@ -210,11 +228,14 @@ describe('VercelAITransport', () => {
       expect(result.sources).toEqual([
         { url: 'https://example.com', title: 'Example' },
       ]);
+      expect(result.toolCallCount).toBe(1);
+      expect(result.stepCount).toBe(1);
     });
 
     it('returns undefined sources when no tools are used', async () => {
       const result = await transport.complete(createRequest());
       expect(result.sources).toBeUndefined();
+      expect(result.toolCallCount).toBe(0);
     });
   });
 
@@ -228,6 +249,8 @@ describe('VercelAITransport', () => {
       expect(chunks.length).toBeGreaterThanOrEqual(2);
       expect(chunks.some(c => c.delta === 'Hello')).toBe(true);
       expect(chunks[chunks.length - 1].done).toBe(true);
+      expect(chunks[chunks.length - 1].usage).toEqual({ inputTokens: 7, outputTokens: 14 });
+      expect(chunks[chunks.length - 1].toolCallCount).toBe(0);
     });
 
     it('passes web search tools to streamText', async () => {
@@ -259,6 +282,8 @@ describe('VercelAITransport', () => {
 
       expect(result.content).toBe('{"title":"test","count":42}');
       expect(result.usage).toEqual({ inputTokens: 15, outputTokens: 25 });
+      expect(result.stepCount).toBe(1);
+      expect(result.toolCallCount).toBe(0);
     });
 
     it('does not pass tools to generateObject even when requested', async () => {
@@ -272,6 +297,64 @@ describe('VercelAITransport', () => {
 
       const callArgs = (generateObject as ReturnType<typeof vi.fn>).mock.calls[0][0];
       expect(callArgs.tools).toBeUndefined();
+    });
+
+    it('disables SDK retries and uses an extended timeout for structured output', async () => {
+      const { generateObject } = await import('ai');
+      const { z } = await import('zod');
+      const schema = z.object({ title: z.string() });
+
+      await transport.generateStructured!(createRequest(), schema);
+
+      expect(generateObject).toHaveBeenCalledWith(
+        expect.objectContaining({
+          maxRetries: 0,
+          timeout: { totalMs: AI_BUDGETS.requestTimeoutMs },
+        }),
+      );
+    });
+
+    it('keeps Synthetic structured output on the SDK JSON-mode path and maps completion tokens', async () => {
+      const { createOpenAICompatible } = await import('@ai-sdk/openai-compatible');
+      const { z } = await import('zod');
+      const schema = z.object({ title: z.string() });
+
+      await transport.generateStructured!(
+        createRequest({
+          providerId: 'synthetic',
+          modelId: 'hf:moonshotai/Kimi-K2.6',
+          maxTokens: AI_BUDGETS.generationMaxTokens,
+        }),
+        schema,
+      );
+
+      const { generateObject } = await import('ai');
+      expect(generateObject).toHaveBeenCalledWith(
+        expect.objectContaining({
+          maxOutputTokens: AI_BUDGETS.generationMaxTokens,
+        }),
+      );
+
+      const compatibleOptions = (createOpenAICompatible as ReturnType<typeof vi.fn>)
+        .mock.calls[0][0] as {
+          supportsStructuredOutputs?: boolean;
+          transformRequestBody?: (body: Record<string, unknown>) => Record<string, unknown>;
+        };
+
+      expect(compatibleOptions.supportsStructuredOutputs).toBeUndefined();
+      expect(compatibleOptions.transformRequestBody).toEqual(expect.any(Function));
+
+      const transformed = compatibleOptions.transformRequestBody?.({
+        model: 'hf:moonshotai/Kimi-K2.6',
+        max_tokens: AI_BUDGETS.generationMaxTokens,
+        response_format: { type: 'json_object' },
+      });
+
+      expect(transformed).toEqual({
+        model: 'hf:moonshotai/Kimi-K2.6',
+        max_completion_tokens: AI_BUDGETS.generationMaxTokens,
+        response_format: { type: 'json_object' },
+      });
     });
   });
 });

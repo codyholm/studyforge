@@ -4,13 +4,14 @@ import { resolveProviderRoute } from './providers.js';
 import { VercelAITransport } from './transports/vercel-ai.js';
 import { FetchTransport } from './transports/fetch.js';
 import { CourseSchemaSchema } from '../../../data/schema/course.schema.js';
-import type { Transport, TransportRequest } from './transports/types.js';
+import type { Transport, TransportRequest, TransportResult } from './transports/types.js';
 import type {
   AuthType,
   ProxyCompletionRequest,
   ProxyCompletionResponse,
   ProxyEnv,
 } from './types.js';
+import { AI_BUDGETS } from './budgets.js';
 
 interface IdempotencyEntry {
   hash: string;
@@ -22,7 +23,7 @@ interface IdempotencyEntry {
 // Per-isolate on Cloudflare Workers — not shared across isolates.
 const idempotencyStore = new Map<string, IdempotencyEntry>();
 const IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
-const MAX_BODY_CHARS = 100_000;
+const MAX_BODY_CHARS = AI_BUDGETS.proxyRequestBodyMaxChars;
 const MAX_BASE64_CHARS = 14_000_000;
 const MAX_FETCHED_RESPONSE_BYTES = 2 * 1024 * 1024;
 
@@ -152,6 +153,146 @@ function toTransportRequest(
     responseFormat: payload.request.responseFormat,
     tools: payload.request.tools,
   };
+}
+
+function inferStage(payload: ProxyCompletionRequest): ProxyCompletionRequest['stage'] | 'unknown' {
+  if (payload.stage) return payload.stage;
+  if (payload.structured) return 'generation';
+  if (payload.request.tools?.includes('web_search')) return 'research';
+
+  const system = payload.request.system?.toLowerCase() ?? '';
+  if (system.includes('content analyzer')) return 'analysis';
+  if (system.includes('quiz questions')) return 'quizGeneration';
+
+  return 'unknown';
+}
+
+function countSources(result: { sources?: Array<{ url: string; title?: string }> }): number {
+  return result.sources?.length ?? 0;
+}
+
+function logCompletionUsage(options: {
+  payload: ProxyCompletionRequest;
+  result: Pick<TransportResult, 'usage' | 'finishReason' | 'sources' | 'stepCount' | 'toolCallCount'>;
+  authType: AuthType;
+  durationMs: number;
+  bodyChars: number;
+  requestId?: string;
+  status: number;
+}) {
+  const { payload, result, authType, durationMs, bodyChars, requestId, status } = options;
+  const usage = result.usage;
+  console.log({
+    event: 'completion_usage',
+    status,
+    stage: inferStage(payload),
+    providerId: payload.providerId,
+    modelId: payload.modelId,
+    authType,
+    requestId,
+    structured: Boolean(payload.structured),
+    stream: Boolean(payload.stream),
+    toolsRequested: payload.request.tools ?? [],
+    toolCallCount: result.toolCallCount ?? 0,
+    sourceCount: countSources(result),
+    stepCount: result.stepCount ?? 1,
+    inputTokens: usage.inputTokens,
+    outputTokens: usage.outputTokens,
+    totalTokens: usage.inputTokens + usage.outputTokens,
+    maxTokens: payload.request.maxTokens,
+    finishReason: result.finishReason,
+    bodyChars,
+    durationMs,
+  });
+}
+
+function logCompletionRejection(options: {
+  stage: ProxyCompletionRequest['stage'] | 'unknown';
+  authType: AuthType;
+  requestId?: string;
+  status: number;
+  error: string;
+  bodyChars: number;
+  durationMs: number;
+}) {
+  console.warn({ event: 'completion_rejected', ...options });
+}
+
+interface CompletionErrorSummary {
+  errorName: string;
+  errorMessage: string;
+  statusCode?: number;
+  code?: string;
+  type?: string;
+  isRetryable?: boolean;
+  responseBodySnippet?: string;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
+function stringField(source: Record<string, unknown> | undefined, key: string): string | undefined {
+  const value = source?.[key];
+  return typeof value === 'string' && value.trim() ? value : undefined;
+}
+
+function numberField(source: Record<string, unknown> | undefined, key: string): number | undefined {
+  const value = source?.[key];
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+function booleanField(source: Record<string, unknown> | undefined, key: string): boolean | undefined {
+  const value = source?.[key];
+  return typeof value === 'boolean' ? value : undefined;
+}
+
+function snippet(value: string | undefined): string | undefined {
+  if (!value) return undefined;
+  return value.length > 1_000 ? `${value.slice(0, 1_000)}...` : value;
+}
+
+function summarizeCompletionError(error: unknown): CompletionErrorSummary {
+  const record = isRecord(error) ? error : undefined;
+  const data = isRecord(record?.data) ? record.data : undefined;
+  const cause = isRecord(record?.cause) ? record.cause : undefined;
+  const errorName = error instanceof Error
+    ? error.name
+    : stringField(record, 'name') ?? 'UnknownError';
+  const errorMessage = error instanceof Error
+    ? error.message
+    : stringField(record, 'message') ?? String(error);
+
+  return {
+    errorName,
+    errorMessage,
+    statusCode:
+      numberField(record, 'statusCode')
+      ?? numberField(record, 'status')
+      ?? numberField(data, 'statusCode')
+      ?? numberField(data, 'status')
+      ?? numberField(cause, 'statusCode')
+      ?? numberField(cause, 'status'),
+    code: stringField(record, 'code') ?? stringField(data, 'code') ?? stringField(cause, 'code'),
+    type: stringField(record, 'type') ?? stringField(data, 'type') ?? stringField(cause, 'type'),
+    isRetryable: booleanField(record, 'isRetryable') ?? booleanField(cause, 'isRetryable'),
+    responseBodySnippet: snippet(
+      stringField(record, 'responseBody')
+      ?? stringField(data, 'responseBody')
+      ?? stringField(cause, 'responseBody'),
+    ),
+  };
+}
+
+function clientErrorDetails(summary: CompletionErrorSummary): string {
+  const parts = [summary.errorName];
+  if (summary.statusCode) parts.push(`status ${summary.statusCode}`);
+  if (summary.code) parts.push(`code ${summary.code}`);
+  if (summary.type) parts.push(`type ${summary.type}`);
+  if (summary.errorMessage && summary.errorMessage !== '<none>') {
+    parts.push(summary.errorMessage);
+  }
+  return parts.join(' | ');
 }
 
 function isPrivateHost(hostname: string): boolean {
@@ -541,6 +682,7 @@ async function handleParse(request: Request): Promise<Response> {
 }
 
 export async function handleProxyRequest(request: Request, env: ProxyEnv): Promise<Response> {
+  const completionStartedAt = Date.now();
   const url = new URL(request.url);
 
   if (request.method === 'OPTIONS') {
@@ -597,6 +739,15 @@ export async function handleProxyRequest(request: Request, env: ProxyEnv): Promi
   }
 
   if (bodyText.length > MAX_BODY_CHARS) {
+    logCompletionRejection({
+      stage: 'unknown',
+      authType,
+      requestId,
+      status: 413,
+      error: 'Request body too large',
+      bodyChars: bodyText.length,
+      durationMs: Date.now() - completionStartedAt,
+    });
     return json(413, { error: 'Request body too large' });
   }
 
@@ -669,10 +820,15 @@ export async function handleProxyRequest(request: Request, env: ProxyEnv): Promi
     const transportReq = toTransportRequest(payload, providerRoute);
 
     let responsePayload: ProxyCompletionResponse;
+    let responseMetadata: Pick<
+      TransportResult,
+      'usage' | 'finishReason' | 'sources' | 'stepCount' | 'toolCallCount'
+    >;
 
     if (payload.structured && transport.generateStructured) {
       // Structured output — use generateObject() via transport
       const result = await transport.generateStructured(transportReq, CourseSchemaSchema);
+      responseMetadata = result;
       responsePayload = {
         content: result.content,
         usage: result.usage,
@@ -716,6 +872,22 @@ export async function handleProxyRequest(request: Request, env: ProxyEnv): Promi
             })}\n\n`;
             controller.enqueue(encoder.encode(sseData));
             if (value.done) {
+              if (value.usage) {
+                logCompletionUsage({
+                  payload,
+                  result: {
+                    usage: value.usage,
+                    finishReason: value.finishReason,
+                    stepCount: value.stepCount,
+                    toolCallCount: value.toolCallCount,
+                  },
+                  authType,
+                  requestId,
+                  status: 200,
+                  bodyChars: bodyText.length,
+                  durationMs: Date.now() - completionStartedAt,
+                });
+              }
               cleanupStream();
               controller.close();
             }
@@ -743,6 +915,7 @@ export async function handleProxyRequest(request: Request, env: ProxyEnv): Promi
     } else {
       // Standard completion
       const result = await transport.complete(transportReq);
+      responseMetadata = result;
       responsePayload = {
         content: result.content,
         usage: result.usage,
@@ -752,6 +925,15 @@ export async function handleProxyRequest(request: Request, env: ProxyEnv): Promi
     }
 
     await recordUsage(deviceId, authType, env.RATE_LIMIT, clientIp);
+    logCompletionUsage({
+      payload,
+      result: responseMetadata,
+      authType,
+      requestId,
+      status: 200,
+      bodyChars: bodyText.length,
+      durationMs: Date.now() - completionStartedAt,
+    });
 
     if (idempotencyKey) {
       idempotencyStore.set(idempotencyKey, {
@@ -772,8 +954,26 @@ export async function handleProxyRequest(request: Request, env: ProxyEnv): Promi
       }
     }
 
-    console.error('[proxy] completion error:', error);
-    return json(500, { error: 'Proxy request failed' });
+    const summary = summarizeCompletionError(error);
+    console.error({
+      event: 'completion_error',
+      stage: inferStage(payload),
+      providerId: payload.providerId,
+      modelId: payload.modelId,
+      authType,
+      requestId,
+      structured: Boolean(payload.structured),
+      stream: Boolean(payload.stream),
+      toolsRequested: payload.request.tools ?? [],
+      maxTokens: payload.request.maxTokens,
+      bodyChars: bodyText.length,
+      durationMs: Date.now() - completionStartedAt,
+      ...summary,
+    });
+    return json(500, {
+      error: 'Proxy request failed',
+      details: clientErrorDetails(summary),
+    });
   } finally {
     if (!streamingResponse) {
       leaveActiveRequest(deviceId);

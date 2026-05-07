@@ -11,12 +11,27 @@ import { createGoogleGenerativeAI } from '@ai-sdk/google';
 import { createOpenAI } from '@ai-sdk/openai';
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import type { ZodSchema } from 'zod';
+import { AI_BUDGETS } from '../budgets.js';
 import type {
   Transport,
   TransportRequest,
   TransportResult,
   StreamChunk,
 } from './types.js';
+
+const AI_SDK_MAX_RETRIES = 0;
+const AI_SDK_CALL_TIMEOUT_MS = AI_BUDGETS.requestTimeoutMs;
+
+function transformSyntheticRequestBody(body: Record<string, unknown>): Record<string, unknown> {
+  const transformed = { ...body };
+
+  if (typeof transformed.max_tokens === 'number') {
+    transformed.max_completion_tokens = transformed.max_tokens;
+    delete transformed.max_tokens;
+  }
+
+  return transformed;
+}
 
 function getModel(
   providerId: string,
@@ -40,6 +55,9 @@ function getModel(
         name: providerId,
         baseURL: baseURL ?? 'https://api.synthetic.new/openai/v1',
         apiKey,
+        ...(providerId === 'synthetic'
+          ? { transformRequestBody: transformSyntheticRequestBody }
+          : {}),
       })(modelId);
   }
 }
@@ -98,6 +116,21 @@ function mapUsage(usage: LanguageModelUsage) {
   };
 }
 
+function countToolCalls(result: {
+  toolCalls?: ReadonlyArray<unknown>;
+  steps?: ReadonlyArray<{ toolCalls?: ReadonlyArray<unknown> }>;
+}): number {
+  if (result.steps) {
+    return result.steps.reduce((total, step) => total + (step.toolCalls?.length ?? 0), 0);
+  }
+
+  return result.toolCalls?.length ?? 0;
+}
+
+function countSteps(result: { steps?: ReadonlyArray<unknown> }): number {
+  return result.steps?.length ?? 1;
+}
+
 function buildMessages(request: TransportRequest) {
   const msgs: Array<{ role: 'system' | 'user' | 'assistant'; content: string }> = [];
   if (request.system) {
@@ -124,14 +157,18 @@ export class VercelAITransport implements Transport {
       messages,
       maxOutputTokens: request.maxTokens,
       temperature: request.temperature,
+      maxRetries: AI_SDK_MAX_RETRIES,
+      timeout: { totalMs: AI_SDK_CALL_TIMEOUT_MS },
       ...(tools ? { tools } : {}),
     });
 
     return {
       content: result.text,
-      usage: mapUsage(result.usage),
+      usage: mapUsage(result.totalUsage),
       finishReason: result.finishReason,
       sources: extractSources(result.sources),
+      stepCount: countSteps(result),
+      toolCallCount: countToolCalls(result),
     };
   }
 
@@ -146,6 +183,8 @@ export class VercelAITransport implements Transport {
       messages,
       maxOutputTokens: request.maxTokens,
       temperature: request.temperature,
+      maxRetries: AI_SDK_MAX_RETRIES,
+      timeout: { totalMs: AI_SDK_CALL_TIMEOUT_MS },
       ...(tools ? { tools } : {}),
     });
 
@@ -153,14 +192,18 @@ export class VercelAITransport implements Transport {
       yield { done: false, delta: part };
     }
 
-    const finalUsage = await result.usage;
+    const finalUsage = await result.totalUsage;
     const finalReason = await result.finishReason;
+    const finalSteps = await result.steps;
+    const finalToolCalls = await result.toolCalls;
 
     yield {
       done: true,
       delta: '',
       usage: mapUsage(finalUsage),
       finishReason: finalReason,
+      stepCount: countSteps({ steps: finalSteps }),
+      toolCallCount: countToolCalls({ steps: finalSteps, toolCalls: finalToolCalls }),
     };
   }
 
@@ -179,12 +222,16 @@ export class VercelAITransport implements Transport {
       schema: zodSchema(schema),
       maxOutputTokens: request.maxTokens,
       temperature: request.temperature,
+      maxRetries: AI_SDK_MAX_RETRIES,
+      timeout: { totalMs: AI_SDK_CALL_TIMEOUT_MS },
     });
 
     return {
       content: JSON.stringify(result.object),
       usage: mapUsage(result.usage),
       finishReason: result.finishReason,
+      stepCount: 1,
+      toolCallCount: 0,
     };
   }
 }

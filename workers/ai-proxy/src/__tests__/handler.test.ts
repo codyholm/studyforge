@@ -10,6 +10,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { Buffer } from 'node:buffer';
 import { strToU8, zipSync } from 'fflate';
 import { handleProxyRequest } from '../handler.js';
+import { AI_BUDGETS } from '../budgets.js';
 import * as rateLimit from '../rate-limit.js';
 import type { ProxyEnv } from '../types.js';
 
@@ -22,17 +23,40 @@ vi.mock('../transports/vercel-ai.js', () => ({
         content: 'mock response',
         usage: { inputTokens: 10, outputTokens: 20 },
         finishReason: 'stop',
+        stepCount: 1,
+        toolCallCount: 0,
       };
     }
     async *stream() {
       yield { done: false, delta: 'hello' };
-      yield { done: true, delta: '', usage: { inputTokens: 5, outputTokens: 10 }, finishReason: 'stop' };
+      yield {
+        done: true,
+        delta: '',
+        usage: { inputTokens: 5, outputTokens: 10 },
+        finishReason: 'stop',
+        stepCount: 1,
+        toolCallCount: 0,
+      };
     }
-    async generateStructured() {
+    async generateStructured(request: { modelId: string }) {
+      if (request.modelId === 'throw-structured') {
+        const error = new Error('upstream timed out');
+        error.name = 'AI_APICallError';
+        Object.assign(error, {
+          statusCode: 504,
+          code: 'gateway_timeout',
+          isRetryable: true,
+          responseBody: '{"error":"provider timeout"}',
+        });
+        throw error;
+      }
+
       return {
         content: '{"test": true}',
         usage: { inputTokens: 10, outputTokens: 20 },
         finishReason: 'stop',
+        stepCount: 1,
+        toolCallCount: 0,
       };
     }
   },
@@ -46,6 +70,8 @@ vi.mock('../transports/fetch.js', () => ({
         content: 'fetch response',
         usage: { inputTokens: 10, outputTokens: 20 },
         finishReason: 'stop',
+        stepCount: 1,
+        toolCallCount: 0,
       };
     }
     async *stream() {
@@ -212,6 +238,35 @@ describe('handleProxyRequest', () => {
       const res = await handleProxyRequest(req, defaultEnv);
       expect(res.status).toBe(400);
     });
+
+    it('returns 413 when the completion request exceeds the shared body budget', async () => {
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const req = new Request('http://localhost:8787/v1/complete', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Device-ID': 'test',
+          'X-Auth-Type': 'byok',
+          'X-BYOK-Key': 'key',
+        },
+        body: 'x'.repeat(AI_BUDGETS.proxyRequestBodyMaxChars + 1),
+      });
+
+      const res = await handleProxyRequest(req, defaultEnv);
+      const body = await res.json() as Record<string, unknown>;
+
+      expect(res.status).toBe(413);
+      expect(body.error).toBe('Request body too large');
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          event: 'completion_rejected',
+          bodyChars: AI_BUDGETS.proxyRequestBodyMaxChars + 1,
+          error: 'Request body too large',
+          status: 413,
+        }),
+      );
+      warnSpy.mockRestore();
+    });
   });
 
   // -----------------------------------------------------------------------
@@ -323,7 +378,7 @@ describe('handleProxyRequest', () => {
       const req = createDiagnosticRequest({
         method: 'POST',
         path: '/v1/diag/echo',
-        body: 'x'.repeat(100_001),
+        body: 'x'.repeat(AI_BUDGETS.proxyRequestBodyMaxChars + 1),
       });
 
       const res = await handleProxyRequest(req, defaultEnv);
@@ -542,6 +597,54 @@ describe('handleProxyRequest', () => {
   // Transport dispatch
   // -----------------------------------------------------------------------
   describe('transport dispatch', () => {
+    it('logs per-call usage metadata without prompt content', async () => {
+      const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+      const req = createRequest({
+        body: {
+          stage: 'research',
+          providerId: 'anthropic',
+          modelId: 'claude-sonnet',
+          request: {
+            messages: [{ role: 'user', content: 'Hello' }],
+            maxTokens: 32000,
+            tools: ['web_search'],
+          },
+        },
+      });
+
+      const res = await handleProxyRequest(req, defaultEnv);
+      expect(res.status).toBe(200);
+
+      const usageCall = logSpy.mock.calls.find(([payload]) =>
+        typeof payload === 'object'
+        && payload !== null
+        && (payload as Record<string, unknown>).event === 'completion_usage',
+      );
+      expect(usageCall).toBeDefined();
+
+      const payload = usageCall?.[0] as Record<string, unknown>;
+      expect(payload).toMatchObject({
+        event: 'completion_usage',
+        status: 200,
+        stage: 'research',
+        providerId: 'anthropic',
+        modelId: 'claude-sonnet',
+        authType: 'byok',
+        structured: false,
+        stream: false,
+        toolCallCount: 0,
+        sourceCount: 0,
+        stepCount: 1,
+        inputTokens: 10,
+        outputTokens: 20,
+        totalTokens: 30,
+        maxTokens: 32000,
+        finishReason: 'stop',
+      });
+      expect(JSON.stringify(payload)).not.toContain('Hello');
+      logSpy.mockRestore();
+    });
+
     it('returns 200 with completion response', async () => {
       const req = createRequest();
       const res = await handleProxyRequest(req, defaultEnv);
@@ -580,6 +683,54 @@ describe('handleProxyRequest', () => {
 
       const body = await res.json() as Record<string, unknown>;
       expect(body.content).toBe('{"test": true}');
+    });
+
+    it('logs sanitized provider error metadata for structured failures', async () => {
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const req = createRequest({
+        body: {
+          providerId: 'anthropic',
+          modelId: 'throw-structured',
+          request: { messages: [{ role: 'user', content: 'Generate secret prompt' }], maxTokens: 1000 },
+          structured: true,
+        },
+      });
+
+      const res = await handleProxyRequest(req, defaultEnv);
+      expect(res.status).toBe(500);
+
+      const body = await res.json() as Record<string, unknown>;
+      expect(body).toEqual({
+        error: 'Proxy request failed',
+        details: 'AI_APICallError | status 504 | code gateway_timeout | upstream timed out',
+      });
+
+      const errorCall = errorSpy.mock.calls.find(([payload]) =>
+        typeof payload === 'object'
+        && payload !== null
+        && (payload as Record<string, unknown>).event === 'completion_error',
+      );
+      expect(errorCall).toBeDefined();
+
+      const payload = errorCall?.[0] as Record<string, unknown>;
+      expect(payload).toMatchObject({
+        event: 'completion_error',
+        stage: 'generation',
+        providerId: 'anthropic',
+        modelId: 'throw-structured',
+        authType: 'byok',
+        structured: true,
+        stream: false,
+        maxTokens: 1000,
+        errorName: 'AI_APICallError',
+        errorMessage: 'upstream timed out',
+        statusCode: 504,
+        code: 'gateway_timeout',
+        isRetryable: true,
+        responseBodySnippet: '{"error":"provider timeout"}',
+      });
+      expect(JSON.stringify(payload)).not.toContain('Generate secret prompt');
+      errorSpy.mockRestore();
     });
 
     it('uses FetchTransport when TRANSPORT_OVERRIDE=fetch', async () => {

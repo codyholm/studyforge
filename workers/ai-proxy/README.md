@@ -26,8 +26,20 @@ npm run deploy
 - `SYNTHETIC_BASE_URL` default `https://api.synthetic.new/openai/v1`
 - `OPENAI_KEY` (optional)
 - `OPENAI_BASE_URL` default `https://api.openai.com/v1`
+- `TRANSPORT_OVERRIDE=fetch` (optional emergency fallback) bypasses the AI SDK transport and calls provider APIs directly.
 - `PROXY_DISABLE_STREAMING=true` disables stream requests
 - `PROXY_DISABLE_RESEARCH=true` blocks research stage requests
+
+Synthetic uses the AI SDK OpenAI-compatible transport. The request body is
+adapted for Synthetic's chat completions shape by sending `max_tokens` as
+`max_completion_tokens`. The SDK's strict `json_schema` mode is not enabled for
+the current CourseSchema because Synthetic's grammar backend rejects some JSON
+Schema keywords emitted from our Zod schema.
+
+AI generation budgets are shared from `../../constants/ai-budgets.ts`: 600s
+request/SDK timeout, 200k proxy request body guard, 150k structured-generation
+input cap, 32k research tokens, 32k analysis tokens, 32,768 structured course
+generation tokens, and 8k quiz-generation tokens.
 
 ## Endpoints
 

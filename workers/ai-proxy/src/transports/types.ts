@@ -28,6 +28,8 @@ export interface TransportResult {
   usage: TransportUsage;
   finishReason?: string;
   sources?: Array<{ url: string; title?: string }>;
+  stepCount?: number;
+  toolCallCount?: number;
   raw?: unknown;
 }
 
@@ -36,6 +38,8 @@ export interface StreamChunk {
   delta: string;
   usage?: TransportUsage;
   finishReason?: string;
+  stepCount?: number;
+  toolCallCount?: number;
 }
 
 export interface Transport {

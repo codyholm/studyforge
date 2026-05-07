@@ -13,6 +13,7 @@ export interface ProxyMessage {
 }
 
 export interface ProxyCompletionRequest {
+  stage?: 'research' | 'analysis' | 'generation' | 'quizGeneration';
   providerId: string;
   modelId: string;
   request: {
