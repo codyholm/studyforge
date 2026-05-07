@@ -256,6 +256,62 @@ function snippet(value: string | undefined): string | undefined {
   return value.length > 1_000 ? `${value.slice(0, 1_000)}...` : value;
 }
 
+const SAFE_ERROR_BODY_KEYS = new Set([
+  'code',
+  'detail',
+  'details',
+  'error',
+  'errors',
+  'message',
+  'name',
+  'reason',
+  'status',
+  'statusCode',
+  'status_code',
+  'type',
+]);
+const REDACTED_ERROR_BODY_VALUE = '[redacted]';
+
+function redactErrorBodyValue(value: unknown, depth = 0): unknown {
+  if (value === null || typeof value === 'number' || typeof value === 'boolean') {
+    return value;
+  }
+
+  if (typeof value === 'string') {
+    return REDACTED_ERROR_BODY_VALUE;
+  }
+
+  if (Array.isArray(value)) {
+    return value.length > 0 ? [REDACTED_ERROR_BODY_VALUE] : [];
+  }
+
+  if (typeof value === 'object') {
+    if (depth >= 2) {
+      return REDACTED_ERROR_BODY_VALUE;
+    }
+
+    const redactedObject: Record<string, unknown> = {};
+    for (const [key, nestedValue] of Object.entries(value).slice(0, 20)) {
+      if (SAFE_ERROR_BODY_KEYS.has(key)) {
+        redactedObject[key] = redactErrorBodyValue(nestedValue, depth + 1);
+      }
+    }
+    return redactedObject;
+  }
+
+  return REDACTED_ERROR_BODY_VALUE;
+}
+
+function sanitizeErrorBodySnippet(value: string | undefined): string | undefined {
+  if (!value) return undefined;
+
+  try {
+    return JSON.stringify(redactErrorBodyValue(JSON.parse(value)));
+  } catch {
+    return REDACTED_ERROR_BODY_VALUE;
+  }
+}
+
 function summarizeCompletionError(error: unknown): CompletionErrorSummary {
   const record = isRecord(error) ? error : undefined;
   const data = isRecord(record?.data) ? record.data : undefined;
@@ -281,12 +337,14 @@ function summarizeCompletionError(error: unknown): CompletionErrorSummary {
     type: stringField(record, 'type') ?? stringField(data, 'type') ?? stringField(cause, 'type'),
     isRetryable: booleanField(record, 'isRetryable') ?? booleanField(cause, 'isRetryable'),
     responseBodySnippet: snippet(
-      stringField(record, 'responseBodySnippet')
-      ?? stringField(data, 'responseBodySnippet')
-      ?? stringField(cause, 'responseBodySnippet')
-      ?? stringField(record, 'responseBody')
-      ?? stringField(data, 'responseBody')
-      ?? stringField(cause, 'responseBody'),
+      sanitizeErrorBodySnippet(
+        stringField(record, 'responseBodySnippet')
+        ?? stringField(data, 'responseBodySnippet')
+        ?? stringField(cause, 'responseBodySnippet')
+        ?? stringField(record, 'responseBody')
+        ?? stringField(data, 'responseBody')
+        ?? stringField(cause, 'responseBody'),
+      ),
     ),
   };
 }

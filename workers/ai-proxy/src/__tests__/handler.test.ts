@@ -77,7 +77,12 @@ vi.mock('../transports/vercel-ai.js', () => ({
           statusCode: 504,
           code: 'gateway_timeout',
           isRetryable: true,
-          responseBody: '{"error":"provider timeout"}',
+          responseBody: JSON.stringify({
+            error: 'provider timeout',
+            prompt: 'Generate secret prompt',
+            sourceTitle: 'Private source title',
+            sourceText: 'Private source text',
+          }),
         });
         throw error;
       }
@@ -802,9 +807,11 @@ describe('handleProxyRequest', () => {
         statusCode: 504,
         code: 'gateway_timeout',
         isRetryable: true,
-        responseBodySnippet: '{"error":"provider timeout"}',
+        responseBodySnippet: '{"error":"[redacted]"}',
       });
       expect(JSON.stringify(payload)).not.toContain('Generate secret prompt');
+      expect(JSON.stringify(payload)).not.toContain('Private source title');
+      expect(JSON.stringify(payload)).not.toContain('Private source text');
       errorSpy.mockRestore();
     });
 
@@ -843,7 +850,7 @@ describe('handleProxyRequest', () => {
         modelId: 'throw-synthetic-search',
         errorName: 'WebSearchError',
         statusCode: 401,
-        responseBodySnippet: '{"error":"bad key","token":"[redacted]"}',
+        responseBodySnippet: '{"error":"[redacted]"}',
       });
 
       const serializedPayload = JSON.stringify(payload);
