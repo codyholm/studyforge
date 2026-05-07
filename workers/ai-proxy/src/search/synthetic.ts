@@ -10,6 +10,7 @@ import {
 export const SYNTHETIC_SEARCH_MAX_RESULTS = 8;
 export const SYNTHETIC_SEARCH_MAX_QUERY_CHARS = 500;
 export const SYNTHETIC_SEARCH_MAX_SNIPPET_CHARS = 700;
+export const SYNTHETIC_SEARCH_MAX_PUBLISHED_CHARS = 100;
 export const SYNTHETIC_SEARCH_MAX_RESPONSE_CHARS = 100_000;
 export const SYNTHETIC_SEARCH_MAX_ERROR_CHARS = 1_000;
 
@@ -223,7 +224,7 @@ function normalizeResults(
     const normalizedResult: WebSearchResult = { url };
     const title = normalizeSearchText(result.title ?? '', 200);
     const text = normalizeSearchText(result.text ?? '', SYNTHETIC_SEARCH_MAX_SNIPPET_CHARS);
-    const published = normalizeSearchText(result.published ?? '', Number.MAX_SAFE_INTEGER);
+    const published = normalizeSearchText(result.published ?? '', SYNTHETIC_SEARCH_MAX_PUBLISHED_CHARS);
 
     if (title) {
       normalizedResult.title = title;

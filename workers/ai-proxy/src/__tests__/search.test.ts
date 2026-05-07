@@ -1,6 +1,7 @@
 import { describe, it, expect, vi } from 'vitest';
 import {
   SYNTHETIC_SEARCH_MAX_QUERY_CHARS,
+  SYNTHETIC_SEARCH_MAX_PUBLISHED_CHARS,
   SYNTHETIC_SEARCH_MAX_RESPONSE_CHARS,
   SYNTHETIC_SEARCH_MAX_RESULTS,
   SYNTHETIC_SEARCH_MAX_SNIPPET_CHARS,
@@ -107,6 +108,7 @@ describe('SyntheticSearchAdapter', () => {
       url: `https://example.com/${index}`,
       title: ` ${'T'.repeat(240)} `,
       text: ` ${'S'.repeat(760)} `,
+      published: ` ${'P'.repeat(160)} `,
     }));
     const fetchImpl = createFetch(jsonResponse({
       results: [
@@ -131,6 +133,7 @@ describe('SyntheticSearchAdapter', () => {
     expect(result.results.every(searchResult => searchResult.url.startsWith('https://'))).toBe(true);
     expect(result.results[0].title).toHaveLength(200);
     expect(result.results[0].text).toHaveLength(SYNTHETIC_SEARCH_MAX_SNIPPET_CHARS);
+    expect(result.results[0].published).toHaveLength(SYNTHETIC_SEARCH_MAX_PUBLISHED_CHARS);
     expect(result.metadata.resultCount).toBe(SYNTHETIC_SEARCH_MAX_RESULTS);
   });
 

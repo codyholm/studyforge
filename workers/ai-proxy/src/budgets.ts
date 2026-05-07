@@ -9,6 +9,7 @@ type SharedBudgetModule = {
 };
 
 const sharedBudgetModule = sharedBudgetExports as SharedBudgetModule;
+// Vitest sees the shared constants as named exports; local tsx dev wraps them under default.
 const resolvedBudgets = sharedBudgetModule.AI_BUDGETS ?? sharedBudgetModule.default?.AI_BUDGETS;
 
 if (!resolvedBudgets) {

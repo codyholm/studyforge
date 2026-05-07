@@ -14,6 +14,7 @@ import type { ZodSchema } from 'zod';
 import { AI_BUDGETS } from '../budgets.js';
 import {
   SyntheticSearchAdapter,
+  SYNTHETIC_SEARCH_MAX_QUERY_CHARS,
   SYNTHETIC_SEARCH_MAX_RESULTS,
 } from '../search/synthetic.js';
 import type {
@@ -165,6 +166,10 @@ function syntheticSearchRequested(request: TransportRequest): boolean {
   return request.providerId === 'synthetic' && (request.tools?.includes('web_search') ?? false);
 }
 
+function normalizeSyntheticSearchQuery(value: string): string {
+  return value.replace(/\s+/g, ' ').trim().slice(0, SYNTHETIC_SEARCH_MAX_QUERY_CHARS);
+}
+
 function deriveSyntheticSearchQuery(messages: ModelMessage[]): string {
   let lastUserMessage: ModelMessage | undefined;
   for (let index = messages.length - 1; index >= 0; index -= 1) {
@@ -181,10 +186,10 @@ function deriveSyntheticSearchQuery(messages: ModelMessage[]): string {
   const prefix = 'Find study sources for the following topic:';
   const content = lastUserMessage.content;
   if (content.startsWith(prefix)) {
-    return content.slice(prefix.length).trim();
+    return normalizeSyntheticSearchQuery(content.slice(prefix.length));
   }
 
-  return content.trim();
+  return normalizeSyntheticSearchQuery(content);
 }
 
 function formatSyntheticSearchContext(response: WebSearchResponse): string {

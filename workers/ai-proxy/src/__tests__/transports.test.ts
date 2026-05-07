@@ -8,7 +8,10 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { AI_BUDGETS } from '../budgets.js';
 import type { TransportRequest } from '../transports/types.js';
-import { SYNTHETIC_SEARCH_MAX_RESULTS } from '../search/synthetic.js';
+import {
+  SYNTHETIC_SEARCH_MAX_QUERY_CHARS,
+  SYNTHETIC_SEARCH_MAX_RESULTS,
+} from '../search/synthetic.js';
 import type { WebSearchAdapter, WebSearchResponse } from '../search/types.js';
 
 // Sentinel objects returned by mock tool factories
@@ -285,6 +288,37 @@ describe('VercelAITransport', () => {
           title: 'URLSession',
         },
       ]);
+    });
+
+    it('caps fallback Synthetic search queries before calling the adapter', async () => {
+      const { VercelAITransport } = await import('../transports/vercel-ai.js');
+      const syntheticSearch: WebSearchAdapter = {
+        search: vi.fn().mockResolvedValue({
+          provider: 'synthetic',
+          query: '',
+          results: [],
+          metadata: {
+            provider: 'synthetic',
+            queryCount: 1,
+            resultCount: 0,
+            durationMs: 1,
+          },
+        }),
+      };
+
+      transport = new VercelAITransport({ syntheticSearch });
+      await transport.complete(createRequest({
+        providerId: 'synthetic',
+        messages: [{ role: 'user', content: `  ${'large topic\n'.repeat(1000)}  ` }],
+        tools: ['web_search'],
+      }));
+
+      expect(syntheticSearch.search).toHaveBeenCalledWith(expect.objectContaining({
+        query: expect.any(String),
+      }));
+      const [searchRequest] = (syntheticSearch.search as ReturnType<typeof vi.fn>).mock.calls[0];
+      expect(searchRequest.query).toHaveLength(SYNTHETIC_SEARCH_MAX_QUERY_CHARS);
+      expect(searchRequest.query).not.toContain('\n');
     });
 
     it('times out stalled Synthetic search, aborts it, and skips generateText', async () => {
