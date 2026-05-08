@@ -33,7 +33,7 @@ const fetchFallback = new FetchTransport();
 const CORS_HEADERS: Record<string, string> = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET,POST,OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type,Authorization,X-Device-ID,X-Auth-Type,X-BYOK-Key,X-Request-ID',
+  'Access-Control-Allow-Headers': 'Content-Type,Authorization,X-Device-ID,X-Auth-Type,X-BYOK-Key,X-Request-ID,X-Admin-Bypass',
 };
 
 function cleanIdempotencyStore(now = Date.now()) {
@@ -72,6 +72,7 @@ interface RequestContext {
   clientIp?: string;
   byokKey: string | null;
   requestId?: string;
+  adminBypass?: boolean;
 }
 
 interface DiagnosticHeaders {
@@ -295,6 +296,24 @@ function clientErrorDetails(summary: CompletionErrorSummary): string {
   return parts.join(' | ');
 }
 
+function rawClientErrorMessage(summary: CompletionErrorSummary): string {
+  if (summary.errorMessage && summary.errorMessage !== '<none>') {
+    return summary.errorMessage;
+  }
+  return summary.errorName;
+}
+
+function completionErrorPayload(summary: CompletionErrorSummary, adminBypass: boolean) {
+  if (!adminBypass) {
+    return { error: 'Proxy request failed' };
+  }
+
+  return {
+    error: rawClientErrorMessage(summary),
+    details: clientErrorDetails(summary),
+  };
+}
+
 function isPrivateHost(hostname: string): boolean {
   // Block common private/reserved ranges and localhost
   if (hostname === 'localhost' || hostname === '[::1]') return true;
@@ -325,6 +344,45 @@ function authenticateAppRequest(request: Request, env: ProxyEnv): Response | nul
   }
 
   return null;
+}
+
+type TimingSafeSubtleCrypto = SubtleCrypto & {
+  timingSafeEqual?: (a: BufferSource, b: BufferSource) => boolean;
+};
+
+function timingSafeEqualDigest(a: ArrayBuffer, b: ArrayBuffer): boolean {
+  const subtle = crypto.subtle as TimingSafeSubtleCrypto;
+  if (typeof subtle.timingSafeEqual === 'function') {
+    return subtle.timingSafeEqual(a, b);
+  }
+
+  const left = new Uint8Array(a);
+  const right = new Uint8Array(b);
+  let diff = left.byteLength ^ right.byteLength;
+  const length = Math.max(left.byteLength, right.byteLength);
+
+  for (let i = 0; i < length; i += 1) {
+    diff |= (left[i] ?? 0) ^ (right[i] ?? 0);
+  }
+
+  return diff === 0;
+}
+
+async function isAdminBypassRequest(request: Request, env: ProxyEnv): Promise<boolean> {
+  const expected = env.ADMIN_SECRET?.trim();
+  const provided = request.headers.get('x-admin-bypass')?.trim();
+
+  if (!expected || !provided) {
+    return false;
+  }
+
+  const encoder = new TextEncoder();
+  const [providedDigest, expectedDigest] = await Promise.all([
+    crypto.subtle.digest('SHA-256', encoder.encode(provided)),
+    crypto.subtle.digest('SHA-256', encoder.encode(expected)),
+  ]);
+
+  return timingSafeEqualDigest(providedDigest, expectedDigest);
 }
 
 function getClientIp(request: Request): string | undefined {
@@ -451,6 +509,14 @@ async function enforceRequestAccess(request: Request, env: ProxyEnv): Promise<Re
     return context;
   }
 
+  const adminBypass = await isAdminBypassRequest(request, env);
+  if (adminBypass) {
+    return {
+      ...context,
+      adminBypass: true,
+    };
+  }
+
   const rateCheck = await checkRateLimit(context.deviceId, context.authType, env.RATE_LIMIT, context.clientIp);
   if (!rateCheck.allowed) {
     return json(
@@ -467,6 +533,10 @@ async function enforceRequestAccess(request: Request, env: ProxyEnv): Promise<Re
 }
 
 async function recordRequestUsage(context: RequestContext, env: ProxyEnv): Promise<void> {
+  if (context.adminBypass) {
+    return;
+  }
+
   await recordUsage(context.deviceId, context.authType, env.RATE_LIMIT, context.clientIp);
 }
 
@@ -731,7 +801,7 @@ export async function handleProxyRequest(request: Request, env: ProxyEnv): Promi
     return response;
   }
 
-  const { authType, byokKey, clientIp, deviceId, requestId } = context;
+  const { authType, byokKey, deviceId, requestId } = context;
 
   const bodyText = await request.text();
   if (!bodyText.trim()) {
@@ -774,7 +844,14 @@ export async function handleProxyRequest(request: Request, env: ProxyEnv): Promi
     return json(503, { error: 'Research stage is temporarily disabled' });
   }
 
-  if (!enterActiveRequest(deviceId)) {
+  const activeRequestEntered = context.adminBypass ? false : enterActiveRequest(deviceId);
+  const leaveActiveRequestIfNeeded = () => {
+    if (activeRequestEntered) {
+      leaveActiveRequest(deviceId);
+    }
+  };
+
+  if (!context.adminBypass && !activeRequestEntered) {
     return json(429, {
       error: 'Only one concurrent generation is allowed per device',
     });
@@ -790,17 +867,17 @@ export async function handleProxyRequest(request: Request, env: ProxyEnv): Promi
     const existing = idempotencyStore.get(idempotencyKey);
     if (existing) {
       if (existing.hash !== bodyHash) {
-        leaveActiveRequest(deviceId);
+        leaveActiveRequestIfNeeded();
         return json(409, { error: 'Idempotency key conflict for different payload' });
       }
 
       if (existing.inProgress) {
-        leaveActiveRequest(deviceId);
+        leaveActiveRequestIfNeeded();
         return json(202, { status: 'in_progress' });
       }
 
       if (existing.response) {
-        leaveActiveRequest(deviceId);
+        leaveActiveRequestIfNeeded();
         return json(200, existing.response);
       }
     }
@@ -839,7 +916,7 @@ export async function handleProxyRequest(request: Request, env: ProxyEnv): Promi
       // Streaming — convert transport stream to SSE format.
       // Keep idempotency inProgress=true and active-request held until
       // the stream finishes, so concurrent requests get 202 / rejected.
-      await recordUsage(deviceId, authType, env.RATE_LIMIT, clientIp);
+      await recordRequestUsage(context, env);
 
       const stream = transport.stream(transportReq);
       const encoder = new TextEncoder();
@@ -852,7 +929,7 @@ export async function handleProxyRequest(request: Request, env: ProxyEnv): Promi
             inProgress: false,
           });
         }
-        leaveActiveRequest(deviceId);
+        leaveActiveRequestIfNeeded();
       };
 
       const readableStream = new ReadableStream({
@@ -924,7 +1001,7 @@ export async function handleProxyRequest(request: Request, env: ProxyEnv): Promi
       };
     }
 
-    await recordUsage(deviceId, authType, env.RATE_LIMIT, clientIp);
+    await recordRequestUsage(context, env);
     logCompletionUsage({
       payload,
       result: responseMetadata,
@@ -970,13 +1047,10 @@ export async function handleProxyRequest(request: Request, env: ProxyEnv): Promi
       durationMs: Date.now() - completionStartedAt,
       ...summary,
     });
-    return json(500, {
-      error: 'Proxy request failed',
-      details: clientErrorDetails(summary),
-    });
+    return json(500, completionErrorPayload(summary, Boolean(context.adminBypass)));
   } finally {
     if (!streamingResponse) {
-      leaveActiveRequest(deviceId);
+      leaveActiveRequestIfNeeded();
     }
   }
 }

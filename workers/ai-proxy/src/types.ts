@@ -51,5 +51,6 @@ export interface ProxyEnv {
   PROXY_DISABLE_RESEARCH?: string;
   TRANSPORT_OVERRIDE?: string;
   APP_SECRET?: string;
+  ADMIN_SECRET?: string;
   RATE_LIMIT?: KVNamespace;
 }
