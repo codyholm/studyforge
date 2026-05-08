@@ -9,7 +9,7 @@ import { strFromU8, unzipSync } from 'fflate';
 import { resolveProviderRoute } from './providers.js';
 import { VercelAITransport } from './transports/vercel-ai.js';
 import { FetchTransport } from './transports/fetch.js';
-import { CourseSchemaSchema } from '../../../data/schema/course.schema.js';
+import { PreNormalizationCourseSchemaSchema } from '../../../data/schema/course.schema.js';
 import type { Transport, TransportRequest, TransportResult } from './transports/types.js';
 import type {
   AuthType,
@@ -1105,7 +1105,7 @@ export async function handleProxyRequest(request: Request, env: ProxyEnv): Promi
 
     if (payload.structured && transport.generateStructured) {
       // Structured output — use generateObject() via transport
-      const result = await transport.generateStructured(transportReq, CourseSchemaSchema);
+      const result = await transport.generateStructured(transportReq, PreNormalizationCourseSchemaSchema);
       responseMetadata = result;
       responsePayload = {
         content: result.content,

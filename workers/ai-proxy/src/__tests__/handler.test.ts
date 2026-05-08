@@ -69,7 +69,7 @@ vi.mock('../transports/vercel-ai.js', () => ({
         toolCallCount: 0,
       };
     }
-    async generateStructured(request: { modelId: string }) {
+    async generateStructured(request: { modelId: string }, schema: { parse(value: unknown): unknown }) {
       if (request.modelId === 'throw-structured') {
         const error = new Error('upstream timed out');
         error.name = 'AI_APICallError';
@@ -85,6 +85,45 @@ vi.mock('../transports/vercel-ai.js', () => ({
           }),
         });
         throw error;
+      }
+
+      if (request.modelId === 'malformed-model-sources') {
+        const parsed = schema.parse({
+          schemaVersion: '1.0',
+          meta: {
+            id: 'test-1',
+            title: 'Worker Structured Course',
+            description: 'A generated course.',
+            icon: '📚',
+            courseType: 'full-course',
+            difficulty: 'beginner',
+            tags: [],
+            createdAt: '2026-05-08T00:00:00.000Z',
+            generatedBy: 'ai',
+          },
+          competencies: [{ id: 'general', name: 'General', color: '#3b82f6' }],
+          tabs: [{
+            id: 'main',
+            label: 'Main',
+            icon: '📖',
+            sections: [{
+              type: 'overview',
+              title: 'Overview',
+              data: { keyPoints: ['Useful point'] },
+            }],
+          }],
+          flashcards: { groups: [] },
+          quiz: { questions: [] },
+          sources: [{ title: '', url: 42, reliability: 'invented' }],
+        });
+
+        return {
+          content: JSON.stringify(parsed),
+          usage: { inputTokens: 10, outputTokens: 20 },
+          finishReason: 'stop',
+          stepCount: 1,
+          toolCallCount: 0,
+        };
       }
 
       return {
@@ -1448,6 +1487,22 @@ describe('handleProxyRequest', () => {
 
       const body = await res.json() as Record<string, unknown>;
       expect(body.content).toBe('{"test": true}');
+    });
+
+    it('uses a pre-normalization schema for structured model sources', async () => {
+      const req = createRequest({
+        body: {
+          providerId: 'anthropic',
+          modelId: 'malformed-model-sources',
+          request: { messages: [{ role: 'user', content: 'Generate' }], maxTokens: 1000 },
+          structured: true,
+        },
+      });
+      const res = await handleProxyRequest(req, defaultEnv);
+      expect(res.status).toBe(200);
+
+      const body = await res.json() as Record<string, unknown>;
+      expect(String(body.content)).toContain('"sources"');
     });
 
     it('masks provider error messages for normal structured failures', async () => {
