@@ -140,9 +140,6 @@ export async function fetchWithManualRedirects(rawUrl: string): Promise<
 
     const location = redirectLocation(response, currentUrl);
     if (!location) {
-      if (classifyUnsafeSourceUrl(currentUrl)) {
-        return { ok: false, reason: 'unsafe-url', message: 'Final URL is not safe to fetch.' };
-      }
       return { ok: true, response, finalUrl: currentUrl };
     }
 
