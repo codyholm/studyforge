@@ -665,7 +665,7 @@ async function enforceRequestAccess(request: Request, env: ProxyEnv): Promise<Re
   return context;
 }
 
-function authenticateSourceVerificationRequest(request: Request, env: ProxyEnv): RequestContext | Response {
+function authenticateUtilityRequest(request: Request, env: ProxyEnv): RequestContext | Response {
   const authError = authenticateAppRequest(request, env);
   if (authError) {
     return authError;
@@ -674,7 +674,7 @@ function authenticateSourceVerificationRequest(request: Request, env: ProxyEnv):
   return getRequestContext(request);
 }
 
-async function throttleSourceVerificationRequest(context: RequestContext, env: ProxyEnv): Promise<Response | null> {
+async function throttleSourceUtilityRequest(context: RequestContext, env: ProxyEnv): Promise<Response | null> {
   const rateCheck = await checkSourceVerificationRateLimit(
     context.deviceId,
     context.authType,
@@ -962,7 +962,7 @@ export async function handleProxyRequest(request: Request, env: ProxyEnv): Promi
   }
 
   if (url.pathname === '/v1/source/verify') {
-    const sourceAccess = authenticateSourceVerificationRequest(request, env);
+    const sourceAccess = authenticateUtilityRequest(request, env);
     if (sourceAccess instanceof Response) {
       return sourceAccess;
     }
@@ -972,7 +972,7 @@ export async function handleProxyRequest(request: Request, env: ProxyEnv): Promi
       return sourcePayload;
     }
 
-    const sourceThrottle = await throttleSourceVerificationRequest(sourceAccess, env);
+    const sourceThrottle = await throttleSourceUtilityRequest(sourceAccess, env);
     if (sourceThrottle) {
       return sourceThrottle;
     }
@@ -980,19 +980,25 @@ export async function handleProxyRequest(request: Request, env: ProxyEnv): Promi
     return json(200, await verifySourceUrls(sourcePayload));
   }
 
+  if (url.pathname === '/v1/scrape') {
+    const scrapeAccess = authenticateUtilityRequest(request, env);
+    if (scrapeAccess instanceof Response) {
+      return scrapeAccess;
+    }
+
+    const scrapeThrottle = await throttleSourceUtilityRequest(scrapeAccess, env);
+    if (scrapeThrottle) {
+      return scrapeThrottle;
+    }
+
+    return handleScrape(request);
+  }
+
   const access = await enforceRequestAccess(request, env);
   if (access instanceof Response) {
     return access;
   }
   const context = access;
-
-  if (url.pathname === '/v1/scrape') {
-    const response = await handleScrape(request);
-    if (response.ok) {
-      await recordRequestUsage(context, env);
-    }
-    return response;
-  }
 
   if (url.pathname === '/v1/parse') {
     const response = await handleParse(request);

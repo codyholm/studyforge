@@ -1124,13 +1124,13 @@ describe('handleProxyRequest', () => {
       await expect(res.json()).resolves.toMatchObject({ error: 'Invalid or missing X-Auth-Type header' });
     });
 
-    it('applies rate limiting to /v1/scrape before fetching', async () => {
+    it('applies utility throttling to /v1/scrape before fetching', async () => {
       const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
         new Response('<html><body>Hello</body></html>', { status: 200 }),
       );
-      vi.mocked(rateLimit.checkRateLimit).mockResolvedValueOnce({
+      vi.mocked(rateLimit.checkSourceVerificationRateLimit).mockResolvedValueOnce({
         allowed: false,
-        reason: 'Hourly rate limit exceeded.',
+        reason: 'Source verification limit exceeded.',
         retryAfterSeconds: 42,
       });
 
@@ -1144,10 +1144,17 @@ describe('handleProxyRequest', () => {
       expect(res.status).toBe(429);
       expect(res.headers.get('Retry-After')).toBe('42');
       expect(fetchSpy).not.toHaveBeenCalled();
+      expect(rateLimit.checkSourceVerificationRateLimit).toHaveBeenCalledWith(
+        'test-device',
+        'byok',
+        undefined,
+        undefined,
+      );
+      expect(rateLimit.checkRateLimit).not.toHaveBeenCalled();
       expect(rateLimit.recordUsage).not.toHaveBeenCalled();
     });
 
-    it('records usage for successful /v1/scrape requests', async () => {
+    it('uses utility throttling without recording generation usage for successful /v1/scrape requests', async () => {
       const readable = readableWords(90);
       vi.spyOn(globalThis, 'fetch').mockResolvedValue(
         new Response(`<html><title>Example &amp; Title</title><body>Hello <b>world</b> ${readable}</body></html>`, {
@@ -1166,8 +1173,14 @@ describe('handleProxyRequest', () => {
       expect(res.status).toBe(200);
       expect(body.title).toBe('Example & Title');
       expect(body.text).toContain('Hello world');
-      expect(rateLimit.checkRateLimit).toHaveBeenCalledWith('test-device', 'byok', undefined, undefined);
-      expect(rateLimit.recordUsage).toHaveBeenCalledWith('test-device', 'byok', undefined, undefined);
+      expect(rateLimit.checkSourceVerificationRateLimit).toHaveBeenCalledWith(
+        'test-device',
+        'byok',
+        undefined,
+        undefined,
+      );
+      expect(rateLimit.checkRateLimit).not.toHaveBeenCalled();
+      expect(rateLimit.recordUsage).not.toHaveBeenCalled();
     });
 
     it('rejects full scrape responses with too little readable text', async () => {
