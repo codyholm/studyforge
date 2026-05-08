@@ -960,13 +960,14 @@ describe('handleProxyRequest', () => {
       });
     });
 
-    it('returns a too-large source failure when the response declares an excessive size', async () => {
+    it('verifies a readable prefix even when the response declares a large size', async () => {
+      const readable = readableWords(90);
       vi.spyOn(globalThis, 'fetch').mockResolvedValue(
-        new Response('small prefix', {
+        new Response(`<html><title>Large Header</title><body>${readable}</body></html>`, {
           status: 200,
           headers: {
             'content-type': 'text/html',
-            'content-length': String((10 * 1024 * 1024) + 1),
+            'content-length': String((100 * 1024 * 1024) + 1),
           },
         }),
       );
@@ -980,15 +981,11 @@ describe('handleProxyRequest', () => {
       expect(res.status).toBe(200);
       expect(body.results[0]).toMatchObject({
         sourceId: 'source-1',
-        ok: false,
-        failure: {
-          sourceId: 'source-1',
-          url: 'https://example.com/article',
-          title: 'Provided title',
-          origin: 'user',
-          reason: 'too-large',
-          message: 'Source response is too large to verify.',
-          relatedVerifiedSourceIds: [],
+        ok: true,
+        verified: {
+          status: 'verified',
+          finalUrl: 'https://example.com/article',
+          fetchedTitle: 'Large Header',
         },
       });
     });
