@@ -12,15 +12,28 @@ import { createOpenAI } from '@ai-sdk/openai';
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import type { ZodSchema } from 'zod';
 import { AI_BUDGETS } from '../budgets.js';
+import {
+  SyntheticSearchAdapter,
+  SYNTHETIC_SEARCH_MAX_QUERY_CHARS,
+  SYNTHETIC_SEARCH_MAX_RESULTS,
+} from '../search/synthetic.js';
+import type {
+  WebSearchAdapter,
+  WebSearchResponse,
+  WebSearchResult,
+} from '../search/types.js';
+import { WebSearchError } from '../search/types.js';
 import type {
   Transport,
   TransportRequest,
   TransportResult,
   StreamChunk,
+  TransportSearchMetadata,
 } from './types.js';
 
 const AI_SDK_MAX_RETRIES = 0;
 const AI_SDK_CALL_TIMEOUT_MS = AI_BUDGETS.requestTimeoutMs;
+const SYNTHETIC_SEARCH_TIMEOUT_MS = 30_000;
 
 function transformSyntheticRequestBody(body: Record<string, unknown>): Record<string, unknown> {
   const transformed = { ...body };
@@ -143,18 +156,204 @@ function buildMessages(request: TransportRequest) {
   return msgs;
 }
 
+type ModelMessage = ReturnType<typeof buildMessages>[number];
+
+export interface VercelAITransportOptions {
+  syntheticSearch?: WebSearchAdapter;
+}
+
+function syntheticSearchRequested(request: TransportRequest): boolean {
+  return request.providerId === 'synthetic' && (request.tools?.includes('web_search') ?? false);
+}
+
+function normalizeSyntheticSearchQuery(value: string): string {
+  return value.replace(/\s+/g, ' ').trim().slice(0, SYNTHETIC_SEARCH_MAX_QUERY_CHARS);
+}
+
+function deriveSyntheticSearchQuery(messages: ModelMessage[]): string {
+  let lastUserMessage: ModelMessage | undefined;
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    if (messages[index].role === 'user') {
+      lastUserMessage = messages[index];
+      break;
+    }
+  }
+
+  if (!lastUserMessage) {
+    return '';
+  }
+
+  const prefix = 'Find study sources for the following topic:';
+  const content = lastUserMessage.content;
+  if (content.startsWith(prefix)) {
+    return normalizeSyntheticSearchQuery(content.slice(prefix.length));
+  }
+
+  return normalizeSyntheticSearchQuery(content);
+}
+
+function formatSyntheticSearchContext(response: WebSearchResponse): string {
+  const candidateSources = response.results.map((result, index) => {
+    const parts = [
+      `${index + 1}. ${result.title ? `${result.title} - ` : ''}${result.url}`,
+    ];
+
+    if (result.text) {
+      parts.push(`Snippet: ${result.text}`);
+    }
+
+    if (result.published) {
+      parts.push(`Published: ${result.published}`);
+    }
+
+    return parts.join('\n');
+  });
+
+  return [
+    'Synthetic search context',
+    'Use only the listed candidate sources below. Do not add unlisted URLs.',
+    'return only the JSON array requested by the system prompt.',
+    '',
+    candidateSources.length > 0 ? candidateSources.join('\n\n') : 'No candidate sources were found.',
+  ].join('\n');
+}
+
+function searchResultsToSources(results: WebSearchResult[]): Array<{ url: string; title?: string }> {
+  return results.map((result) => ({
+    url: result.url,
+    ...(result.title ? { title: result.title } : {}),
+  }));
+}
+
+function mergeSources(
+  primary: Array<{ url: string; title?: string }> | undefined,
+  secondary: Array<{ url: string; title?: string }> | undefined,
+): Array<{ url: string; title?: string }> | undefined {
+  const merged: Array<{ url: string; title?: string }> = [];
+  const seenURLs = new Set<string>();
+
+  for (const source of [...(primary ?? []), ...(secondary ?? [])]) {
+    if (seenURLs.has(source.url)) {
+      continue;
+    }
+
+    seenURLs.add(source.url);
+    merged.push(source);
+  }
+
+  return merged.length > 0 ? merged : undefined;
+}
+
+async function searchSyntheticWithTimeout(
+  request: TransportRequest,
+  messages: ModelMessage[],
+  syntheticSearch: WebSearchAdapter,
+): Promise<WebSearchResponse> {
+  const abortController = new AbortController();
+  const timeoutError = new WebSearchError('Synthetic search timed out', {
+    provider: 'synthetic',
+  });
+  let timeoutId: ReturnType<typeof setTimeout> | undefined;
+
+  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+    timeoutId = setTimeout(() => {
+      abortController.abort(timeoutError);
+      reject(timeoutError);
+    }, SYNTHETIC_SEARCH_TIMEOUT_MS);
+  });
+
+  try {
+    return await Promise.race([
+      syntheticSearch.search({
+        apiKey: request.apiKey,
+        baseURL: request.baseURL,
+        query: deriveSyntheticSearchQuery(messages),
+        maxResults: SYNTHETIC_SEARCH_MAX_RESULTS,
+        signal: abortController.signal,
+      }),
+      timeoutPromise,
+    ]);
+  } finally {
+    if (timeoutId !== undefined) {
+      clearTimeout(timeoutId);
+    }
+  }
+}
+
+function appendSyntheticSearchContextToLastUserMessage(
+  messages: ModelMessage[],
+  context: string,
+): ModelMessage[] {
+  let lastUserIndex = -1;
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    if (messages[index].role === 'user') {
+      lastUserIndex = index;
+      break;
+    }
+  }
+
+  if (lastUserIndex === -1) {
+    return [
+      ...messages.map((message) => ({ ...message })),
+      { role: 'user', content: context },
+    ];
+  }
+
+  return messages.map((message, index) => {
+    if (index !== lastUserIndex) {
+      return { ...message };
+    }
+
+    return {
+      ...message,
+      content: `${message.content}\n\n${context}`,
+    };
+  });
+}
+
+async function augmentSyntheticSearch(
+  request: TransportRequest,
+  messages: ModelMessage[],
+  syntheticSearch: WebSearchAdapter,
+): Promise<{
+  messages: ModelMessage[];
+  sources?: Array<{ url: string; title?: string }>;
+  search?: TransportSearchMetadata;
+}> {
+  if (!syntheticSearchRequested(request)) {
+    return { messages };
+  }
+
+  const response = await searchSyntheticWithTimeout(request, messages, syntheticSearch);
+
+  return {
+    messages: appendSyntheticSearchContextToLastUserMessage(
+      messages,
+      formatSyntheticSearchContext(response),
+    ),
+    sources: searchResultsToSources(response.results),
+    search: response.metadata,
+  };
+}
+
 export class VercelAITransport implements Transport {
   readonly name = 'vercel-ai';
+  private readonly syntheticSearch: WebSearchAdapter;
+
+  constructor(options: VercelAITransportOptions = {}) {
+    this.syntheticSearch = options.syntheticSearch ?? new SyntheticSearchAdapter();
+  }
 
   async complete(request: TransportRequest): Promise<TransportResult> {
     const wantsWebSearch = request.tools?.includes('web_search') ?? false;
     const model = getModel(request.providerId, request.apiKey, request.modelId, request.baseURL);
     const tools = buildWebSearchTools(request.providerId, request.apiKey, wantsWebSearch);
     const messages = buildMessages(request);
+    const augmentedSearch = await augmentSyntheticSearch(request, messages, this.syntheticSearch);
 
     const result = await generateText({
       model,
-      messages,
+      messages: augmentedSearch.messages,
       maxOutputTokens: request.maxTokens,
       temperature: request.temperature,
       maxRetries: AI_SDK_MAX_RETRIES,
@@ -166,7 +365,8 @@ export class VercelAITransport implements Transport {
       content: result.text,
       usage: mapUsage(result.totalUsage),
       finishReason: result.finishReason,
-      sources: extractSources(result.sources),
+      sources: mergeSources(extractSources(result.sources), augmentedSearch.sources),
+      search: augmentedSearch.search,
       stepCount: countSteps(result),
       toolCallCount: countToolCalls(result),
     };

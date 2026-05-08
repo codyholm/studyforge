@@ -18,7 +18,38 @@ import type { ProxyCompletionRequest, ProxyEnv } from '../types.js';
 vi.mock('../transports/vercel-ai.js', () => ({
   VercelAITransport: class {
     name = 'vercel-ai';
-    async complete() {
+    async complete(request: { providerId: string; modelId: string }) {
+      if (request.modelId === 'throw-synthetic-search') {
+        const error = new Error('Synthetic search failed with HTTP 401');
+        error.name = 'WebSearchError';
+        Object.assign(error, {
+          status: 401,
+          responseBodySnippet: '{"error":"bad key","token":"[redacted]"}',
+        });
+        throw error;
+      }
+
+      if (request.providerId === 'synthetic') {
+        return {
+          content: 'synthetic response',
+          usage: { inputTokens: 10, outputTokens: 20 },
+          finishReason: 'stop',
+          sources: [{
+            url: 'https://example.test/search-result',
+            title: 'Synthetic private source title',
+            snippet: 'Synthetic private source snippet',
+          }],
+          search: {
+            provider: 'synthetic',
+            queryCount: 1,
+            resultCount: 1,
+            durationMs: 33,
+          },
+          stepCount: 1,
+          toolCallCount: 0,
+        };
+      }
+
       return {
         content: 'mock response',
         usage: { inputTokens: 10, outputTokens: 20 },
@@ -46,7 +77,12 @@ vi.mock('../transports/vercel-ai.js', () => ({
           statusCode: 504,
           code: 'gateway_timeout',
           isRetryable: true,
-          responseBody: '{"error":"provider timeout"}',
+          responseBody: JSON.stringify({
+            error: 'provider timeout',
+            prompt: 'Generate secret prompt',
+            sourceTitle: 'Private source title',
+            sourceText: 'Private source text',
+          }),
         });
         throw error;
       }
@@ -88,11 +124,11 @@ vi.mock('../rate-limit.js', () => ({
 }));
 
 vi.mock('../providers.js', () => ({
-  resolveProviderRoute: vi.fn().mockReturnValue({
-    providerId: 'anthropic',
+  resolveProviderRoute: vi.fn((providerId: string) => ({
+    providerId,
     baseURL: 'https://api.anthropic.com',
     apiKey: 'test-key',
-  }),
+  })),
 }));
 
 function createRequest(options: {
@@ -746,6 +782,50 @@ describe('handleProxyRequest', () => {
       logSpy.mockRestore();
     });
 
+    it('logs Synthetic search metadata without logging prompt or snippets', async () => {
+      const privatePrompt = 'private prompt token sf-private-prompt-123';
+      const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+      const req = createRequest({
+        body: {
+          stage: 'research',
+          providerId: 'synthetic',
+          modelId: 'synthetic-research-model',
+          request: {
+            messages: [{ role: 'user', content: privatePrompt }],
+            maxTokens: 32000,
+            tools: ['web_search'],
+          },
+        },
+      });
+
+      const res = await handleProxyRequest(req, defaultEnv);
+      expect(res.status).toBe(200);
+
+      const usageCall = logSpy.mock.calls.find(([payload]) =>
+        typeof payload === 'object'
+        && payload !== null
+        && (payload as Record<string, unknown>).event === 'completion_usage',
+      );
+      expect(usageCall).toBeDefined();
+
+      const payload = usageCall?.[0] as Record<string, unknown>;
+      expect(payload).toMatchObject({
+        event: 'completion_usage',
+        providerId: 'synthetic',
+        modelId: 'synthetic-research-model',
+        searchProvider: 'synthetic',
+        searchQueryCount: 1,
+        searchResultCount: 1,
+        searchDurationMs: 33,
+      });
+
+      const serializedPayload = JSON.stringify(payload);
+      expect(serializedPayload).not.toContain(privatePrompt);
+      expect(serializedPayload).not.toContain('Synthetic private source title');
+      expect(serializedPayload).not.toContain('Synthetic private source snippet');
+      logSpy.mockRestore();
+    });
+
     it('returns 200 with completion response', async () => {
       const req = createRequest();
       const res = await handleProxyRequest(req, defaultEnv);
@@ -874,9 +954,55 @@ describe('handleProxyRequest', () => {
         statusCode: 504,
         code: 'gateway_timeout',
         isRetryable: true,
-        responseBodySnippet: '{"error":"provider timeout"}',
+        responseBodySnippet: '{"error":"[redacted]"}',
       });
       expect(JSON.stringify(payload)).not.toContain('Generate secret prompt');
+      expect(JSON.stringify(payload)).not.toContain('Private source title');
+      expect(JSON.stringify(payload)).not.toContain('Private source text');
+      errorSpy.mockRestore();
+    });
+
+    it('logs sanitized Synthetic search error snippets', async () => {
+      const unsanitizedPromptKey = 'sf-unsanitized-prompt-key-456';
+      const unsanitizedByokKey = 'sk-live-unsanitized-search-key';
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const req = createRequest({
+        headers: { 'X-BYOK-Key': unsanitizedByokKey },
+        body: {
+          stage: 'research',
+          providerId: 'synthetic',
+          modelId: 'throw-synthetic-search',
+          request: {
+            messages: [{ role: 'user', content: `Search with ${unsanitizedPromptKey}` }],
+            maxTokens: 32000,
+            tools: ['web_search'],
+          },
+        },
+      });
+
+      const res = await handleProxyRequest(req, defaultEnv);
+      expect(res.status).toBe(500);
+
+      const errorCall = errorSpy.mock.calls.find(([payload]) =>
+        typeof payload === 'object'
+        && payload !== null
+        && (payload as Record<string, unknown>).event === 'completion_error',
+      );
+      expect(errorCall).toBeDefined();
+
+      const payload = errorCall?.[0] as Record<string, unknown>;
+      expect(payload).toMatchObject({
+        event: 'completion_error',
+        providerId: 'synthetic',
+        modelId: 'throw-synthetic-search',
+        errorName: 'WebSearchError',
+        statusCode: 401,
+        responseBodySnippet: '{"error":"[redacted]"}',
+      });
+
+      const serializedPayload = JSON.stringify(payload);
+      expect(serializedPayload).not.toContain(unsanitizedPromptKey);
+      expect(serializedPayload).not.toContain(unsanitizedByokKey);
       errorSpy.mockRestore();
     });
 

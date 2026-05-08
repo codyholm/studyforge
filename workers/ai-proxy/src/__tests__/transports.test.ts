@@ -5,9 +5,14 @@
  * fetch are mocked to isolate transport logic.
  */
 
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { AI_BUDGETS } from '../budgets.js';
 import type { TransportRequest } from '../transports/types.js';
+import {
+  SYNTHETIC_SEARCH_MAX_QUERY_CHARS,
+  SYNTHETIC_SEARCH_MAX_RESULTS,
+} from '../search/synthetic.js';
+import type { WebSearchAdapter, WebSearchResponse } from '../search/types.js';
 
 // Sentinel objects returned by mock tool factories
 const mockOpenAIWebSearch = { type: 'provider-defined', name: 'openai-web-search' };
@@ -92,6 +97,10 @@ function createRequest(overrides: Partial<TransportRequest> = {}): TransportRequ
 
 describe('VercelAITransport', () => {
   let transport: InstanceType<typeof import('../transports/vercel-ai.js').VercelAITransport>;
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
 
   beforeEach(async () => {
     vi.clearAllMocks();
@@ -206,15 +215,187 @@ describe('VercelAITransport', () => {
       expect(callArgs.tools).toBeUndefined();
     });
 
-    it('does not pass tools for unknown providers even with web_search', async () => {
+    it('runs Synthetic search before generateText when web_search is requested', async () => {
       const { generateText } = await import('ai');
-      await transport.complete(createRequest({
+      const { VercelAITransport } = await import('../transports/vercel-ai.js');
+      const searchResponse: WebSearchResponse = {
+        provider: 'synthetic',
+        query: 'Swift URLSession caching',
+        results: [
+          {
+            url: 'https://developer.apple.com/documentation/foundation/urlsession',
+            title: 'URLSession',
+            text: 'Apple documentation for URLSession and URL loading APIs.',
+          },
+        ],
+        metadata: {
+          provider: 'synthetic',
+          queryCount: 1,
+          resultCount: 1,
+          durationMs: 42,
+        },
+      };
+      const syntheticSearch: WebSearchAdapter = {
+        search: vi.fn().mockResolvedValue(searchResponse),
+      };
+
+      transport = new VercelAITransport({ syntheticSearch });
+      const originalPrompt = 'Find study sources for the following topic:\n\nSwift URLSession caching';
+      const request = createRequest({
         providerId: 'synthetic',
+        apiKey: 'synthetic-key',
+        baseURL: 'https://api.synthetic.new/openai/v1',
+        system: 'Return a JSON array of study sources.',
+        messages: [
+          {
+            role: 'user',
+            content: originalPrompt,
+          },
+        ],
         tools: ['web_search'],
-      }));
+      });
+      const result = await transport.complete(request);
+
+      expect(syntheticSearch.search).toHaveBeenCalledWith({
+        apiKey: 'synthetic-key',
+        baseURL: 'https://api.synthetic.new/openai/v1',
+        query: 'Swift URLSession caching',
+        maxResults: SYNTHETIC_SEARCH_MAX_RESULTS,
+        signal: expect.any(AbortSignal),
+      });
 
       const callArgs = (generateText as ReturnType<typeof vi.fn>).mock.calls[0][0];
       expect(callArgs.tools).toBeUndefined();
+      const messages = callArgs.messages as Array<{ role: string; content: string }>;
+      expect(messages).toHaveLength(2);
+      expect(messages[1]?.role).toBe('user');
+      const mergedUserContent = messages[1]?.content ?? '';
+      expect(mergedUserContent).toContain(originalPrompt);
+      expect(mergedUserContent).toContain('Synthetic search context');
+      expect(mergedUserContent.indexOf(originalPrompt)).toBeLessThan(
+        mergedUserContent.indexOf('Synthetic search context'),
+      );
+      expect(mergedUserContent).toContain(
+        'https://developer.apple.com/documentation/foundation/urlsession',
+      );
+      expect(mergedUserContent).toContain(
+        'Apple documentation for URLSession and URL loading APIs.',
+      );
+      expect(mergedUserContent).toContain('return only the JSON array');
+      expect(request.messages[0]?.content).toBe(originalPrompt);
+      expect(result.search).toEqual({
+        provider: 'synthetic',
+        queryCount: 1,
+        resultCount: 1,
+        durationMs: 42,
+      });
+      expect(result.sources).toEqual([
+        {
+          url: 'https://developer.apple.com/documentation/foundation/urlsession',
+          title: 'URLSession',
+        },
+      ]);
+    });
+
+    it('caps fallback Synthetic search queries before calling the adapter', async () => {
+      const { VercelAITransport } = await import('../transports/vercel-ai.js');
+      const syntheticSearch: WebSearchAdapter = {
+        search: vi.fn().mockResolvedValue({
+          provider: 'synthetic',
+          query: '',
+          results: [],
+          metadata: {
+            provider: 'synthetic',
+            queryCount: 1,
+            resultCount: 0,
+            durationMs: 1,
+          },
+        }),
+      };
+
+      transport = new VercelAITransport({ syntheticSearch });
+      await transport.complete(createRequest({
+        providerId: 'synthetic',
+        messages: [{ role: 'user', content: `  ${'large topic\n'.repeat(1000)}  ` }],
+        tools: ['web_search'],
+      }));
+
+      expect(syntheticSearch.search).toHaveBeenCalledWith(expect.objectContaining({
+        query: expect.any(String),
+      }));
+      const [searchRequest] = (syntheticSearch.search as ReturnType<typeof vi.fn>).mock.calls[0];
+      expect(searchRequest.query).toHaveLength(SYNTHETIC_SEARCH_MAX_QUERY_CHARS);
+      expect(searchRequest.query).not.toContain('\n');
+    });
+
+    it('times out stalled Synthetic search, aborts it, and skips generateText', async () => {
+      vi.useFakeTimers();
+
+      const { generateText } = await import('ai');
+      const { VercelAITransport } = await import('../transports/vercel-ai.js');
+      let searchSignal: AbortSignal | undefined;
+      let aborted = false;
+      const syntheticSearch: WebSearchAdapter = {
+        search: vi.fn((searchRequest) => {
+          if ('signal' in searchRequest && searchRequest.signal instanceof AbortSignal) {
+            const signal = searchRequest.signal;
+            searchSignal = signal;
+            signal.addEventListener('abort', () => {
+              aborted = true;
+            });
+          }
+
+          return new Promise<WebSearchResponse>(() => {});
+        }),
+      };
+
+      transport = new VercelAITransport({ syntheticSearch });
+      const completion = transport.complete(createRequest({
+        providerId: 'synthetic',
+        tools: ['web_search'],
+      }));
+      const observedCompletion = completion.then(
+        () => ({ status: 'resolved' as const }),
+        (error: unknown) => ({ status: 'rejected' as const, error }),
+      );
+
+      await vi.advanceTimersByTimeAsync(30_000);
+      const outcome = await Promise.race([
+        observedCompletion,
+        Promise.resolve({ status: 'pending' as const }),
+      ]);
+
+      expect(outcome.status).toBe('rejected');
+      expect(outcome).toMatchObject({
+        error: {
+          name: 'WebSearchError',
+          provider: 'synthetic',
+          message: 'Synthetic search timed out',
+        },
+      });
+      expect(searchSignal).toBeInstanceOf(AbortSignal);
+      expect(aborted).toBe(true);
+      expect(generateText).not.toHaveBeenCalled();
+    });
+
+    it('does not run Synthetic search when web_search is absent', async () => {
+      const { generateText } = await import('ai');
+      const { VercelAITransport } = await import('../transports/vercel-ai.js');
+      const syntheticSearch: WebSearchAdapter = {
+        search: vi.fn(),
+      };
+
+      transport = new VercelAITransport({ syntheticSearch });
+      const result = await transport.complete(createRequest({
+        providerId: 'synthetic',
+        tools: [],
+      }));
+
+      expect(syntheticSearch.search).not.toHaveBeenCalled();
+      const callArgs = (generateText as ReturnType<typeof vi.fn>).mock.calls[0][0];
+      expect(callArgs.tools).toBeUndefined();
+      expect(callArgs.messages).toEqual([{ role: 'user', content: 'Hello' }]);
+      expect(result.search).toBeUndefined();
     });
 
     // --- Source extraction ---

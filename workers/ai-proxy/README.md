@@ -37,6 +37,11 @@ adapted for Synthetic's chat completions shape by sending `max_tokens` as
 the current CourseSchema because Synthetic's grammar backend rejects some JSON
 Schema keywords emitted from our Zod schema.
 
+For non-streaming research requests that include `tools: ['web_search']`,
+Synthetic runs Worker-side search first: the proxy calls Synthetic
+`POST /v2/search`, injects candidate sources into the prompt context, then
+continues through the same AI SDK OpenAI-compatible chat completion path.
+
 AI generation budgets are shared from `../../constants/ai-budgets.ts`: 600s
 request/SDK timeout, 200k proxy request body guard, 150k structured-generation
 input cap, 32k research tokens, 32k analysis tokens, 32,768 structured course
