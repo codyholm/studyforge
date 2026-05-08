@@ -36,6 +36,12 @@ function limitForAuthType(authType: AuthType): number {
   return 30; // byok
 }
 
+function sourceVerificationLimitForAuthType(authType: AuthType): number {
+  if (authType === 'free') return 10;
+  if (authType === 'credits') return 60;
+  return 120; // byok
+}
+
 // ---------------------------------------------------------------------------
 // KV-backed rate limiting
 // ---------------------------------------------------------------------------
@@ -45,6 +51,13 @@ function kvKey(authType: AuthType, deviceId: string, window: number, ip?: string
     return `rl:free:${deviceId}:${ip}:${window}`;
   }
   return `rl:${authType}:${deviceId}:${window}`;
+}
+
+function sourceVerificationKvKey(authType: AuthType, deviceId: string, window: number, ip?: string): string {
+  if (authType === 'free' && ip) {
+    return `rl:source-verify:free:${deviceId}:${ip}:${window}`;
+  }
+  return `rl:source-verify:${authType}:${deviceId}:${window}`;
 }
 
 async function kvCheck(
@@ -88,6 +101,30 @@ async function kvRecord(
 
   // TTL of 2 hours: the current window plus one extra hour for clock skew safety
   await kv.put(key, String(count + 1), { expirationTtl: 7200 });
+}
+
+async function kvCheckAndRecordSourceVerification(
+  kv: KVNamespace,
+  authType: AuthType,
+  deviceId: string,
+  now: number,
+  ip?: string,
+): Promise<{ allowed: boolean; retryAfterSeconds?: number; reason?: string }> {
+  const window = hourWindow(now);
+  const key = sourceVerificationKvKey(authType, deviceId, window, ip);
+  const limit = sourceVerificationLimitForAuthType(authType);
+
+  const raw = await kv.get(key);
+  const count = raw ? Number(raw) : 0;
+
+  if (count >= limit) {
+    const windowStart = window * 3_600_000;
+    const retryAfterSeconds = Math.max(1, Math.ceil((windowStart + 3_600_000 - now) / 1000));
+    return { allowed: false, retryAfterSeconds, reason: 'Source verification limit exceeded.' };
+  }
+
+  await kv.put(key, String(count + 1), { expirationTtl: 7200 });
+  return { allowed: true };
 }
 
 // ---------------------------------------------------------------------------
@@ -135,6 +172,29 @@ function memoryRecord(authType: AuthType, deviceId: string, now: number, ip?: st
   memoryWindows.set(key, existing);
 }
 
+function memoryCheckAndRecordSourceVerification(
+  authType: AuthType,
+  deviceId: string,
+  now: number,
+  ip?: string,
+): { allowed: boolean; retryAfterSeconds?: number; reason?: string } {
+  const window = hourWindow(now);
+  const key = sourceVerificationKvKey(authType, deviceId, window, ip);
+  const limit = sourceVerificationLimitForAuthType(authType);
+
+  const existing = memoryWindows.get(key);
+  const count = !existing || existing.startedAt !== window ? 0 : existing.count;
+
+  if (count >= limit) {
+    const windowStart = window * 3_600_000;
+    const retryAfterSeconds = Math.max(1, Math.ceil((windowStart + 3_600_000 - now) / 1000));
+    return { allowed: false, retryAfterSeconds, reason: 'Source verification limit exceeded.' };
+  }
+
+  memoryWindows.set(key, { startedAt: window, count: count + 1 });
+  return { allowed: true };
+}
+
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
@@ -165,6 +225,20 @@ export async function recordUsage(
   }
   warnKVFallback();
   memoryRecord(authType, deviceId, now, ip);
+}
+
+export async function checkSourceVerificationRateLimit(
+  deviceId: string,
+  authType: AuthType,
+  kv: KVNamespace | undefined,
+  ip?: string,
+  now = Date.now(),
+): Promise<{ allowed: boolean; retryAfterSeconds?: number; reason?: string }> {
+  if (kv) {
+    return kvCheckAndRecordSourceVerification(kv, authType, deviceId, now, ip);
+  }
+  warnKVFallback();
+  return memoryCheckAndRecordSourceVerification(authType, deviceId, now, ip);
 }
 
 // Concurrency tracking stays in-memory — it's per-isolate by design

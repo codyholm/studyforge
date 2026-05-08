@@ -271,3 +271,7 @@ export const CourseSchemaSchema = z.object({
   sources: z.array(SourceSchema).optional(),
   navConfig: NavConfigSchema.optional(),
 });
+
+export const PreNormalizationCourseSchemaSchema = CourseSchemaSchema.extend({
+  sources: z.unknown().optional(),
+});

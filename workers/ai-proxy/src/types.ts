@@ -38,6 +38,60 @@ export interface ProxyCompletionResponse {
   sources?: Array<{ url: string; title?: string }>;
 }
 
+export type SourceOrigin = 'user' | 'research';
+
+export interface SourceVerifySource {
+  sourceId: string;
+  url: string;
+  title?: string;
+  origin: SourceOrigin;
+}
+
+export interface SourceVerifyRequest {
+  sources: SourceVerifySource[];
+}
+
+export type SourceVerifyFailureReason =
+  | 'unreachable'
+  | 'blocked'
+  | 'unsupported-content-type'
+  | 'too-little-readable-text'
+  | 'needs-browser-rendering'
+  | 'too-large'
+  | 'unsafe-url';
+
+export interface SourceVerifiedMetadata {
+  status: 'verified';
+  finalUrl: string;
+  fetchedTitle?: string;
+  contentType?: string;
+  textPreviewChars: number;
+}
+
+export interface SourceVerifyFailure extends SourceVerifySource {
+  reason: SourceVerifyFailureReason;
+  message: string;
+  relatedVerifiedSourceIds: string[];
+}
+
+export interface SourceVerifySuccessResult {
+  sourceId: string;
+  ok: true;
+  verified: SourceVerifiedMetadata;
+}
+
+export interface SourceVerifyFailureResult {
+  sourceId: string;
+  ok: false;
+  failure: SourceVerifyFailure;
+}
+
+export type SourceVerifyResult = SourceVerifySuccessResult | SourceVerifyFailureResult;
+
+export interface SourceVerifyResponse {
+  results: SourceVerifyResult[];
+}
+
 export interface ProxyEnv {
   SYNTHETIC_API_KEY?: string;
   SYNTHETIC_BASE_URL?: string;
