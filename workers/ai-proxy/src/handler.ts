@@ -665,16 +665,32 @@ async function enforceRequestAccess(request: Request, env: ProxyEnv): Promise<Re
   return context;
 }
 
-function authenticateUtilityRequest(request: Request, env: ProxyEnv): RequestContext | Response {
+async function authenticateUtilityRequest(request: Request, env: ProxyEnv): Promise<RequestContext | Response> {
   const authError = authenticateAppRequest(request, env);
   if (authError) {
     return authError;
   }
 
-  return getRequestContext(request);
+  const context = getRequestContext(request);
+  if (context instanceof Response) {
+    return context;
+  }
+
+  if (await isAdminBypassRequest(request, env)) {
+    return {
+      ...context,
+      adminBypass: true,
+    };
+  }
+
+  return context;
 }
 
 async function throttleSourceUtilityRequest(context: RequestContext, env: ProxyEnv): Promise<Response | null> {
+  if (context.adminBypass) {
+    return null;
+  }
+
   const rateCheck = await checkSourceVerificationRateLimit(
     context.deviceId,
     context.authType,
@@ -962,7 +978,7 @@ export async function handleProxyRequest(request: Request, env: ProxyEnv): Promi
   }
 
   if (url.pathname === '/v1/source/verify') {
-    const sourceAccess = authenticateUtilityRequest(request, env);
+    const sourceAccess = await authenticateUtilityRequest(request, env);
     if (sourceAccess instanceof Response) {
       return sourceAccess;
     }
@@ -981,7 +997,7 @@ export async function handleProxyRequest(request: Request, env: ProxyEnv): Promi
   }
 
   if (url.pathname === '/v1/scrape') {
-    const scrapeAccess = authenticateUtilityRequest(request, env);
+    const scrapeAccess = await authenticateUtilityRequest(request, env);
     if (scrapeAccess instanceof Response) {
       return scrapeAccess;
     }

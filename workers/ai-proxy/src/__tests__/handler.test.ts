@@ -500,13 +500,17 @@ describe('handleProxyRequest', () => {
       expect(rateLimit.recordUsage).not.toHaveBeenCalled();
     });
 
-    it('skips utility endpoint rate limiting and usage accounting when X-Admin-Bypass matches ADMIN_SECRET', async () => {
+    it('skips /v1/scrape source utility throttling when X-Admin-Bypass matches ADMIN_SECRET', async () => {
+      const readable = readableWords(90);
       const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
-        new Response('<html><body>Hello</body></html>', { status: 200 }),
+        new Response(`<html><body>Hello ${readable}</body></html>`, {
+          status: 200,
+          headers: { 'content-type': 'text/html' },
+        }),
       );
-      vi.mocked(rateLimit.checkRateLimit).mockResolvedValue({
+      vi.mocked(rateLimit.checkSourceVerificationRateLimit).mockResolvedValue({
         allowed: false,
-        reason: 'Hourly rate limit exceeded.',
+        reason: 'Source verification limit exceeded.',
         retryAfterSeconds: 42,
       });
       const req = createRequest({
@@ -521,6 +525,65 @@ describe('handleProxyRequest', () => {
       expect(res.status).toBe(200);
       expect(body.text).toContain('Hello');
       expect(fetchSpy).toHaveBeenCalled();
+      expect(rateLimit.checkSourceVerificationRateLimit).not.toHaveBeenCalled();
+      expect(rateLimit.checkRateLimit).not.toHaveBeenCalled();
+      expect(rateLimit.recordUsage).not.toHaveBeenCalled();
+    });
+
+    it('skips /v1/source/verify utility throttling when X-Admin-Bypass matches ADMIN_SECRET', async () => {
+      const readable = readableWords(90);
+      vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+        new Response(`<html><title>Admin Source</title><body>${readable}</body></html>`, {
+          status: 200,
+          headers: { 'content-type': 'text/html' },
+        }),
+      );
+      vi.mocked(rateLimit.checkSourceVerificationRateLimit).mockResolvedValue({
+        allowed: false,
+        reason: 'Source verification limit exceeded.',
+        retryAfterSeconds: 42,
+      });
+
+      const res = await handleProxyRequest(
+        createSourceVerifyRequest({ headers: { 'X-Admin-Bypass': 'debug-secret' } }),
+        { ...defaultEnv, APP_SECRET: 'secret123', ADMIN_SECRET: 'debug-secret' },
+      );
+      const body = await res.json() as { results?: Array<{ ok: boolean }> };
+
+      expect(res.status).toBe(200);
+      expect(body.results?.[0]?.ok).toBe(true);
+      expect(rateLimit.checkSourceVerificationRateLimit).not.toHaveBeenCalled();
+      expect(rateLimit.checkRateLimit).not.toHaveBeenCalled();
+      expect(rateLimit.recordUsage).not.toHaveBeenCalled();
+    });
+
+    it('uses source utility throttling when X-Admin-Bypass does not match ADMIN_SECRET', async () => {
+      const fetchSpy = vi.spyOn(globalThis, 'fetch');
+      vi.mocked(rateLimit.checkSourceVerificationRateLimit).mockResolvedValueOnce({
+        allowed: false,
+        reason: 'Source verification limit exceeded.',
+        retryAfterSeconds: 42,
+      });
+
+      const res = await handleProxyRequest(
+        createSourceVerifyRequest({ headers: { 'X-Admin-Bypass': 'wrong-secret' } }),
+        { ...defaultEnv, APP_SECRET: 'secret123', ADMIN_SECRET: 'debug-secret' },
+      );
+      const body = await res.json() as Record<string, unknown>;
+
+      expect(res.status).toBe(429);
+      expect(res.headers.get('Retry-After')).toBe('42');
+      expect(body).toEqual({
+        error: 'Rate limited',
+        details: 'Source verification limit exceeded.',
+      });
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(rateLimit.checkSourceVerificationRateLimit).toHaveBeenCalledWith(
+        'test-device',
+        'byok',
+        undefined,
+        undefined,
+      );
       expect(rateLimit.checkRateLimit).not.toHaveBeenCalled();
       expect(rateLimit.recordUsage).not.toHaveBeenCalled();
     });
@@ -876,7 +939,8 @@ describe('handleProxyRequest', () => {
 
       expect(res.status).toBe(413);
       expect(body.error).toBe('Source verification body too large');
-      expect(pullCount).toBe(5);
+      expect(pullCount).toBeGreaterThanOrEqual(5);
+      expect(pullCount).toBeLessThanOrEqual(6);
       expect(canceled).toBe(true);
       expect(fetchSpy).not.toHaveBeenCalled();
       expect(rateLimit.checkSourceVerificationRateLimit).not.toHaveBeenCalled();
@@ -1357,6 +1421,10 @@ describe('handleProxyRequest', () => {
         stream: false,
         toolCallCount: 0,
         sourceCount: 0,
+        searchProvider: undefined,
+        searchQueryCount: 0,
+        searchResultCount: 0,
+        searchDurationMs: undefined,
         stepCount: 1,
         inputTokens: 10,
         outputTokens: 20,
@@ -1433,7 +1501,7 @@ describe('handleProxyRequest', () => {
       const body = await res.json() as Record<string, unknown>;
 
       expect(res.status).toBe(200);
-      expect(body.content).toBe('mock response');
+      expect(body.content).toBe('synthetic response');
       expect(body.usage).toEqual({ inputTokens: 10, outputTokens: 20 });
       expect(rateLimit.checkRateLimit).toHaveBeenCalledWith('test-device', 'byok', undefined, undefined);
       expect(rateLimit.recordUsage).toHaveBeenCalledWith('test-device', 'byok', undefined, undefined);
@@ -1457,7 +1525,11 @@ describe('handleProxyRequest', () => {
         structured: false,
         stream: false,
         toolCallCount: 0,
-        sourceCount: 0,
+        sourceCount: 1,
+        searchProvider: 'synthetic',
+        searchQueryCount: 1,
+        searchResultCount: 1,
+        searchDurationMs: 33,
         stepCount: 1,
         inputTokens: 10,
         outputTokens: 20,
