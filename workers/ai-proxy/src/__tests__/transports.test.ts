@@ -240,7 +240,8 @@ describe('VercelAITransport', () => {
       };
 
       transport = new VercelAITransport({ syntheticSearch });
-      const result = await transport.complete(createRequest({
+      const originalPrompt = 'Find study sources for the following topic:\n\nSwift URLSession caching';
+      const request = createRequest({
         providerId: 'synthetic',
         apiKey: 'synthetic-key',
         baseURL: 'https://api.synthetic.new/openai/v1',
@@ -248,11 +249,12 @@ describe('VercelAITransport', () => {
         messages: [
           {
             role: 'user',
-            content: 'Find study sources for the following topic:\n\nSwift URLSession caching',
+            content: originalPrompt,
           },
         ],
         tools: ['web_search'],
-      }));
+      });
+      const result = await transport.complete(request);
 
       expect(syntheticSearch.search).toHaveBeenCalledWith({
         apiKey: 'synthetic-key',
@@ -264,18 +266,23 @@ describe('VercelAITransport', () => {
 
       const callArgs = (generateText as ReturnType<typeof vi.fn>).mock.calls[0][0];
       expect(callArgs.tools).toBeUndefined();
-      expect(callArgs.messages).toHaveLength(3);
-      expect(callArgs.messages[2]).toEqual({
-        role: 'user',
-        content: expect.stringContaining('Synthetic search context'),
-      });
-      expect(callArgs.messages[2].content).toContain(
+      const messages = callArgs.messages as Array<{ role: string; content: string }>;
+      expect(messages).toHaveLength(2);
+      expect(messages[1]?.role).toBe('user');
+      const mergedUserContent = messages[1]?.content ?? '';
+      expect(mergedUserContent).toContain(originalPrompt);
+      expect(mergedUserContent).toContain('Synthetic search context');
+      expect(mergedUserContent.indexOf(originalPrompt)).toBeLessThan(
+        mergedUserContent.indexOf('Synthetic search context'),
+      );
+      expect(mergedUserContent).toContain(
         'https://developer.apple.com/documentation/foundation/urlsession',
       );
-      expect(callArgs.messages[2].content).toContain(
+      expect(mergedUserContent).toContain(
         'Apple documentation for URLSession and URL loading APIs.',
       );
-      expect(callArgs.messages[2].content).toContain('return only the JSON array');
+      expect(mergedUserContent).toContain('return only the JSON array');
+      expect(request.messages[0]?.content).toBe(originalPrompt);
       expect(result.search).toEqual({
         provider: 'synthetic',
         queryCount: 1,

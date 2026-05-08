@@ -280,6 +280,37 @@ async function searchSyntheticWithTimeout(
   }
 }
 
+function appendSyntheticSearchContextToLastUserMessage(
+  messages: ModelMessage[],
+  context: string,
+): ModelMessage[] {
+  let lastUserIndex = -1;
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    if (messages[index].role === 'user') {
+      lastUserIndex = index;
+      break;
+    }
+  }
+
+  if (lastUserIndex === -1) {
+    return [
+      ...messages.map((message) => ({ ...message })),
+      { role: 'user', content: context },
+    ];
+  }
+
+  return messages.map((message, index) => {
+    if (index !== lastUserIndex) {
+      return { ...message };
+    }
+
+    return {
+      ...message,
+      content: `${message.content}\n\n${context}`,
+    };
+  });
+}
+
 async function augmentSyntheticSearch(
   request: TransportRequest,
   messages: ModelMessage[],
@@ -296,10 +327,10 @@ async function augmentSyntheticSearch(
   const response = await searchSyntheticWithTimeout(request, messages, syntheticSearch);
 
   return {
-    messages: [
-      ...messages,
-      { role: 'user', content: formatSyntheticSearchContext(response) },
-    ],
+    messages: appendSyntheticSearchContextToLastUserMessage(
+      messages,
+      formatSyntheticSearchContext(response),
+    ),
     sources: searchResultsToSources(response.results),
     search: response.metadata,
   };
