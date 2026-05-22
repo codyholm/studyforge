@@ -16,7 +16,9 @@ import type {
   ProxyCompletionRequest,
   ProxyCompletionResponse,
   ProxyEnv,
+  SourceVerifyFailureReason,
   SourceVerifyRequest,
+  SourceVerifyResponse,
 } from './types.js';
 import { AI_BUDGETS } from './budgets.js';
 import { scrapeReadableSourceUrl, verifySourceUrls } from './source-utils.js';
@@ -36,6 +38,7 @@ const MAX_BASE64_CHARS = 14_000_000;
 const MAX_FETCHED_RESPONSE_BYTES = 2 * 1024 * 1024;
 const MAX_SOURCE_VERIFY_SOURCES = 25;
 const MAX_SOURCE_VERIFY_BODY_BYTES = 64 * 1024;
+const MAX_SCRAPE_BODY_BYTES = 16 * 1024;
 const MAX_SOURCE_VERIFY_SOURCE_ID_CHARS = 128;
 const MAX_SOURCE_VERIFY_URL_CHARS = 2_048;
 const MAX_SOURCE_VERIFY_TITLE_CHARS = 500;
@@ -253,6 +256,10 @@ function inferStage(payload: ProxyCompletionRequest): ProxyCompletionRequest['st
   return 'unknown';
 }
 
+function isResearchRequest(payload: ProxyCompletionRequest): boolean {
+  return inferStage(payload) === 'research';
+}
+
 function countSources(result: { sources?: Array<{ url: string; title?: string }> }): number {
   return result.sources?.length ?? 0;
 }
@@ -306,6 +313,135 @@ function logCompletionRejection(options: {
   durationMs: number;
 }) {
   console.warn({ event: 'completion_rejected', ...options });
+}
+
+function sourceOriginCounts(sources: SourceVerifyRequest['sources']) {
+  return sources.reduce(
+    (counts, source) => ({
+      userSourceCount: counts.userSourceCount + (source.origin === 'user' ? 1 : 0),
+      researchSourceCount: counts.researchSourceCount + (source.origin === 'research' ? 1 : 0),
+    }),
+    { userSourceCount: 0, researchSourceCount: 0 },
+  );
+}
+
+function sourceVerifyFailureReasonCounts(results: SourceVerifyResponse['results']) {
+  const counts: Partial<Record<SourceVerifyFailureReason, number>> = {};
+
+  for (const result of results) {
+    if (result.ok) continue;
+    counts[result.failure.reason] = (counts[result.failure.reason] ?? 0) + 1;
+  }
+
+  return counts;
+}
+
+function logSourceVerifyUsage(options: {
+  context: RequestContext;
+  request: SourceVerifyRequest;
+  response: SourceVerifyResponse;
+  status: number;
+  durationMs: number;
+}) {
+  const verifiedCount = options.response.results.filter((result) => result.ok).length;
+  const failedCount = options.response.results.length - verifiedCount;
+
+  console.log({
+    event: 'source_verify_usage',
+    status: options.status,
+    authType: options.context.authType,
+    requestId: options.context.requestId,
+    sourceCount: options.request.sources.length,
+    ...sourceOriginCounts(options.request.sources),
+    verifiedCount,
+    failedCount,
+    failureReasonCounts: sourceVerifyFailureReasonCounts(options.response.results),
+    durationMs: options.durationMs,
+  });
+}
+
+function logSourceVerifyRejection(options: {
+  context: RequestContext;
+  request?: SourceVerifyRequest;
+  status: number;
+  durationMs: number;
+  errorKind: string;
+}) {
+  console.warn({
+    event: 'source_verify_rejected',
+    status: options.status,
+    authType: options.context.authType,
+    requestId: options.context.requestId,
+    errorKind: options.errorKind,
+    ...(options.request
+      ? {
+          sourceCount: options.request.sources.length,
+          ...sourceOriginCounts(options.request.sources),
+        }
+      : {}),
+    durationMs: options.durationMs,
+  });
+}
+
+function logSourceUtilityError(options: {
+  event: 'source_verify_error' | 'source_scrape_error';
+  context: RequestContext;
+  status: number;
+  durationMs: number;
+  error: unknown;
+}) {
+  console.error({
+    event: options.event,
+    status: options.status,
+    authType: options.context.authType,
+    requestId: options.context.requestId,
+    errorName: options.error instanceof Error ? options.error.name : 'UnknownError',
+    durationMs: options.durationMs,
+  });
+}
+
+function logSourceScrapeUsage(options: {
+  context: RequestContext;
+  status: number;
+  durationMs: number;
+  ok: boolean;
+  errorKind?: string;
+  failureReason?: SourceVerifyFailureReason;
+  upstreamStatus?: number;
+  finalUrlChanged?: boolean;
+  contentType?: string;
+  textChars?: number;
+}) {
+  console.log({
+    event: 'source_scrape_usage',
+    status: options.status,
+    authType: options.context.authType,
+    requestId: options.context.requestId,
+    ok: options.ok,
+    errorKind: options.errorKind,
+    failureReason: options.failureReason,
+    upstreamStatus: options.upstreamStatus,
+    finalUrlChanged: options.finalUrlChanged,
+    contentType: options.contentType,
+    textChars: options.textChars,
+    durationMs: options.durationMs,
+  });
+}
+
+function logSourceScrapeRejection(options: {
+  context: RequestContext;
+  status: number;
+  durationMs: number;
+  errorKind: string;
+}) {
+  console.warn({
+    event: 'source_scrape_rejected',
+    status: options.status,
+    authType: options.context.authType,
+    requestId: options.context.requestId,
+    errorKind: options.errorKind,
+    durationMs: options.durationMs,
+  });
 }
 
 interface CompletionErrorSummary {
@@ -808,35 +944,39 @@ async function readRequestTextWithByteLimit(
   return new TextDecoder('utf-8', { fatal: false }).decode(bytes);
 }
 
-async function readSourceVerifyPayload(request: Request): Promise<SourceVerifyRequest | Response> {
+type SourceVerifyPayloadReadResult =
+  | { ok: true; request: SourceVerifyRequest }
+  | { ok: false; response: Response; errorKind: string };
+
+async function readSourceVerifyPayload(request: Request): Promise<SourceVerifyPayloadReadResult> {
   const bodyText = await readRequestTextWithByteLimit(
     request,
     MAX_SOURCE_VERIFY_BODY_BYTES,
     'Source verification body too large',
   );
   if (bodyText instanceof Response) {
-    return bodyText;
+    return { ok: false, response: bodyText, errorKind: 'body-too-large' };
   }
 
   let body: unknown;
   try {
     body = JSON.parse(bodyText);
   } catch {
-    return json(400, { error: 'Body must be valid JSON' });
+    return { ok: false, response: json(400, { error: 'Body must be valid JSON' }), errorKind: 'invalid-json' };
   }
 
   const fieldSizeError = hasOversizedSourceVerifyField(body);
   if (fieldSizeError) {
-    return json(400, { error: 'Source verification field too large' });
+    return { ok: false, response: json(400, { error: 'Source verification field too large' }), errorKind: 'field-too-large' };
   }
 
   const payload = normalizeSourceVerifyPayload(body);
   if (!payload) {
-    return json(400, { error: 'Malformed source verification payload' });
+    return { ok: false, response: json(400, { error: 'Malformed source verification payload' }), errorKind: 'malformed-request' };
   }
 
   if (payload.sources.length > MAX_SOURCE_VERIFY_SOURCES) {
-    return json(400, { error: 'At most 25 sources can be verified at once' });
+    return { ok: false, response: json(400, { error: 'At most 25 sources can be verified at once' }), errorKind: 'too-many-sources' };
   }
 
   for (const source of payload.sources) {
@@ -845,22 +985,53 @@ async function readSourceVerifyPayload(request: Request): Promise<SourceVerifyRe
       || source.url.length > MAX_SOURCE_VERIFY_URL_CHARS
       || (source.title !== undefined && source.title.length > MAX_SOURCE_VERIFY_TITLE_CHARS)
     ) {
-      return json(400, { error: 'Source verification field too large' });
+      return { ok: false, response: json(400, { error: 'Source verification field too large' }), errorKind: 'field-too-large' };
     }
   }
 
-  return payload;
+  return { ok: true, request: payload };
 }
 
-async function handleScrape(request: Request): Promise<Response> {
+async function handleScrape(
+  request: Request,
+  context: RequestContext,
+  startedAt: number,
+): Promise<Response> {
+  const bodyText = await readRequestTextWithByteLimit(
+    request,
+    MAX_SCRAPE_BODY_BYTES,
+    'Scrape body too large',
+  );
+  if (bodyText instanceof Response) {
+    logSourceScrapeRejection({
+      context,
+      status: bodyText.status,
+      durationMs: Date.now() - startedAt,
+      errorKind: 'body-too-large',
+    });
+    return bodyText;
+  }
+
   let body: unknown;
   try {
-    body = await request.json();
+    body = JSON.parse(bodyText);
   } catch {
+    logSourceScrapeRejection({
+      context,
+      status: 400,
+      durationMs: Date.now() - startedAt,
+      errorKind: 'invalid-json',
+    });
     return json(400, { error: 'Body must be valid JSON' });
   }
 
   if (!body || typeof body !== 'object' || typeof (body as Record<string, unknown>).url !== 'string') {
+    logSourceScrapeRejection({
+      context,
+      status: 400,
+      durationMs: Date.now() - startedAt,
+      errorKind: 'invalid-request',
+    });
     return json(400, { error: 'Missing or invalid "url" field' });
   }
 
@@ -870,19 +1041,59 @@ async function handleScrape(request: Request): Promise<Response> {
   try {
     scraped = await scrapeReadableSourceUrl(rawUrl, MAX_FETCHED_RESPONSE_BYTES);
   } catch (err) {
-    console.error('[scrape] fetch error:', err);
+    logSourceUtilityError({
+      event: 'source_scrape_error',
+      context,
+      status: 502,
+      durationMs: Date.now() - startedAt,
+      error: err,
+    });
     return json(502, { error: 'Failed to fetch URL' });
   }
 
   if (!scraped.ok) {
     if (scraped.reason === 'too-large') {
+      logSourceScrapeUsage({
+        context,
+        status: 413,
+        durationMs: Date.now() - startedAt,
+        ok: false,
+        failureReason: scraped.reason,
+        upstreamStatus: scraped.status,
+      });
       return json(413, { error: 'Fetched content too large' });
     }
     if (scraped.reason === 'unsafe-url' || scraped.reason === 'unsupported-content-type') {
+      logSourceScrapeUsage({
+        context,
+        status: 400,
+        durationMs: Date.now() - startedAt,
+        ok: false,
+        failureReason: scraped.reason,
+        upstreamStatus: scraped.status,
+      });
       return json(400, { error: scraped.message });
     }
+    logSourceScrapeUsage({
+      context,
+      status: 502,
+      durationMs: Date.now() - startedAt,
+      ok: false,
+      failureReason: scraped.reason,
+      upstreamStatus: scraped.status,
+    });
     return json(502, { error: scraped.message });
   }
+
+  logSourceScrapeUsage({
+    context,
+    status: 200,
+    durationMs: Date.now() - startedAt,
+    ok: true,
+    finalUrlChanged: scraped.finalUrl !== rawUrl,
+    contentType: scraped.contentType,
+    textChars: scraped.text.length,
+  });
 
   return json(200, {
     text: scraped.text,
@@ -984,16 +1195,49 @@ export async function handleProxyRequest(request: Request, env: ProxyEnv): Promi
     }
 
     const sourcePayload = await readSourceVerifyPayload(request);
-    if (sourcePayload instanceof Response) {
-      return sourcePayload;
+    if (!sourcePayload.ok) {
+      logSourceVerifyRejection({
+        context: sourceAccess,
+        status: sourcePayload.response.status,
+        durationMs: Date.now() - completionStartedAt,
+        errorKind: sourcePayload.errorKind,
+      });
+      return sourcePayload.response;
     }
 
+    const sourceVerifyRequest = sourcePayload.request;
     const sourceThrottle = await throttleSourceUtilityRequest(sourceAccess, env);
     if (sourceThrottle) {
+      logSourceVerifyRejection({
+        context: sourceAccess,
+        request: sourceVerifyRequest,
+        status: sourceThrottle.status,
+        durationMs: Date.now() - completionStartedAt,
+        errorKind: 'throttled',
+      });
       return sourceThrottle;
     }
 
-    return json(200, await verifySourceUrls(sourcePayload));
+    try {
+      const response = await verifySourceUrls(sourceVerifyRequest);
+      logSourceVerifyUsage({
+        context: sourceAccess,
+        request: sourceVerifyRequest,
+        response,
+        status: 200,
+        durationMs: Date.now() - completionStartedAt,
+      });
+      return json(200, response);
+    } catch (error) {
+      logSourceUtilityError({
+        event: 'source_verify_error',
+        context: sourceAccess,
+        status: 500,
+        durationMs: Date.now() - completionStartedAt,
+        error,
+      });
+      return json(500, { error: 'Source verification failed' });
+    }
   }
 
   if (url.pathname === '/v1/scrape') {
@@ -1004,10 +1248,16 @@ export async function handleProxyRequest(request: Request, env: ProxyEnv): Promi
 
     const scrapeThrottle = await throttleSourceUtilityRequest(scrapeAccess, env);
     if (scrapeThrottle) {
+      logSourceScrapeRejection({
+        context: scrapeAccess,
+        status: scrapeThrottle.status,
+        durationMs: Date.now() - completionStartedAt,
+        errorKind: 'throttled',
+      });
       return scrapeThrottle;
     }
 
-    return handleScrape(request);
+    return handleScrape(request, scrapeAccess, completionStartedAt);
   }
 
   const access = await enforceRequestAccess(request, env);
@@ -1062,7 +1312,7 @@ export async function handleProxyRequest(request: Request, env: ProxyEnv): Promi
 
   if (
     env.PROXY_DISABLE_RESEARCH === 'true'
-    && payload.request.system?.toLowerCase().includes('supplementary')
+    && isResearchRequest(payload)
   ) {
     return json(503, { error: 'Research stage is temporarily disabled' });
   }

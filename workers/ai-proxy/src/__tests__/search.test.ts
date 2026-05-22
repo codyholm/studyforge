@@ -2,7 +2,7 @@ import { describe, it, expect, vi } from 'vitest';
 import {
   SYNTHETIC_SEARCH_MAX_QUERY_CHARS,
   SYNTHETIC_SEARCH_MAX_PUBLISHED_CHARS,
-  SYNTHETIC_SEARCH_MAX_RESPONSE_CHARS,
+  SYNTHETIC_SEARCH_MAX_RESPONSE_BYTES,
   SYNTHETIC_SEARCH_MAX_RESULTS,
   SYNTHETIC_SEARCH_MAX_SNIPPET_CHARS,
   SyntheticSearchAdapter,
@@ -32,6 +32,32 @@ describe('SyntheticSearchAdapter', () => {
       'https://api.synthetic.new/v2/search',
     );
     expect(syntheticSearchEndpoint('not a url')).toBe('https://api.synthetic.new/v2/search');
+  });
+
+  it('does not call the default global fetch with the adapter as this', async () => {
+    const originalFetch = globalThis.fetch;
+    const fetchImpl = vi.fn(function fetchWithReceiverCheck(this: unknown) {
+      if (this instanceof SyntheticSearchAdapter) {
+        throw new TypeError('Illegal invocation');
+      }
+
+      return Promise.resolve(jsonResponse({ results: [] }));
+    }) as unknown as typeof fetch;
+    vi.stubGlobal('fetch', fetchImpl);
+
+    try {
+      const adapter = new SyntheticSearchAdapter();
+
+      await adapter.search({
+        apiKey: 'synthetic-key',
+        baseURL: 'https://api.synthetic.new/openai/v1',
+        query: 'Swift URLSession caching',
+      });
+
+      expect(fetchImpl).toHaveBeenCalled();
+    } finally {
+      vi.stubGlobal('fetch', originalFetch);
+    }
   });
 
   it('posts the documented request shape and returns a normalized result', async () => {
@@ -224,7 +250,7 @@ describe('SyntheticSearchAdapter', () => {
     const cancel = vi.fn();
     const stream = new ReadableStream<Uint8Array>({
       start(controller) {
-        controller.enqueue(new Uint8Array(SYNTHETIC_SEARCH_MAX_RESPONSE_CHARS));
+        controller.enqueue(new Uint8Array(SYNTHETIC_SEARCH_MAX_RESPONSE_BYTES));
         controller.enqueue(new Uint8Array(1));
       },
       cancel,
