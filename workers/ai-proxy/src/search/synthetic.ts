@@ -11,7 +11,7 @@ export const SYNTHETIC_SEARCH_MAX_RESULTS = 8;
 export const SYNTHETIC_SEARCH_MAX_QUERY_CHARS = 500;
 export const SYNTHETIC_SEARCH_MAX_SNIPPET_CHARS = 700;
 export const SYNTHETIC_SEARCH_MAX_PUBLISHED_CHARS = 100;
-export const SYNTHETIC_SEARCH_MAX_RESPONSE_CHARS = 1_000_000;
+export const SYNTHETIC_SEARCH_MAX_RESPONSE_BYTES = 1_000_000;
 export const SYNTHETIC_SEARCH_MAX_ERROR_CHARS = 1_000;
 
 const SYNTHETIC_SEARCH_DEFAULT_BASE_URL = 'https://api.synthetic.new/openai/v1';
@@ -137,7 +137,7 @@ async function readResponseText(response: Response, apiKey: string): Promise<str
   }
 
   const contentLengthBytes = Number(contentLength);
-  if (contentLengthBytes > SYNTHETIC_SEARCH_MAX_RESPONSE_CHARS) {
+  if (contentLengthBytes > SYNTHETIC_SEARCH_MAX_RESPONSE_BYTES) {
     throw new WebSearchError('Synthetic search response body is not streamable', {
       provider: 'synthetic',
       status: response.status,
@@ -145,7 +145,7 @@ async function readResponseText(response: Response, apiKey: string): Promise<str
   }
 
   const buffer = await response.arrayBuffer();
-  if (buffer.byteLength > SYNTHETIC_SEARCH_MAX_RESPONSE_CHARS) {
+  if (buffer.byteLength > SYNTHETIC_SEARCH_MAX_RESPONSE_BYTES) {
     throw new WebSearchError('Synthetic search response exceeded maximum size', {
       provider: 'synthetic',
       status: response.status,
@@ -179,7 +179,7 @@ async function readStreamedResponseText(response: Response, apiKey: string): Pro
 
     if (value) {
       totalBytes += value.byteLength;
-      if (totalBytes > SYNTHETIC_SEARCH_MAX_RESPONSE_CHARS) {
+      if (totalBytes > SYNTHETIC_SEARCH_MAX_RESPONSE_BYTES) {
         await reader.cancel();
         throw new WebSearchError('Synthetic search response exceeded maximum size', {
           provider: 'synthetic',

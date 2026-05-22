@@ -2,7 +2,7 @@ import { describe, it, expect, vi } from 'vitest';
 import {
   SYNTHETIC_SEARCH_MAX_QUERY_CHARS,
   SYNTHETIC_SEARCH_MAX_PUBLISHED_CHARS,
-  SYNTHETIC_SEARCH_MAX_RESPONSE_CHARS,
+  SYNTHETIC_SEARCH_MAX_RESPONSE_BYTES,
   SYNTHETIC_SEARCH_MAX_RESULTS,
   SYNTHETIC_SEARCH_MAX_SNIPPET_CHARS,
   SyntheticSearchAdapter,
@@ -250,7 +250,7 @@ describe('SyntheticSearchAdapter', () => {
     const cancel = vi.fn();
     const stream = new ReadableStream<Uint8Array>({
       start(controller) {
-        controller.enqueue(new Uint8Array(SYNTHETIC_SEARCH_MAX_RESPONSE_CHARS));
+        controller.enqueue(new Uint8Array(SYNTHETIC_SEARCH_MAX_RESPONSE_BYTES));
         controller.enqueue(new Uint8Array(1));
       },
       cancel,
