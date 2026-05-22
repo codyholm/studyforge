@@ -328,7 +328,48 @@ describe('VercelAITransport', () => {
       expect(searchRequest.query).not.toContain('\n');
     });
 
-    it('times out stalled Synthetic search, aborts it, and skips generateText', async () => {
+    it('uses only the topic text for StudyForge research prompt search queries', async () => {
+      const { VercelAITransport } = await import('../transports/vercel-ai.js');
+      const syntheticSearch: WebSearchAdapter = {
+        search: vi.fn().mockResolvedValue({
+          provider: 'synthetic',
+          query: '',
+          results: [],
+          metadata: {
+            provider: 'synthetic',
+            queryCount: 1,
+            resultCount: 0,
+            durationMs: 1,
+          },
+        }),
+      };
+
+      transport = new VercelAITransport({ syntheticSearch });
+      await transport.complete(createRequest({
+        providerId: 'synthetic',
+        messages: [{
+          role: 'user',
+          content: [
+            'Find study sources for the following topic:',
+            '',
+            'Intro to data structures and algorithms',
+            '',
+            'User-provided URL sources (metadata only; later verification decides readability):',
+            '[{"url":"https://example.com/very/long/source/url"}]',
+            '',
+            'User-provided text/file source previews (bounded to 500 chars each; previews are not full source content):',
+            '[{"title":"dsaguide.pdf","preview":"arrays linked lists trees graphs"}]',
+          ].join('\n'),
+        }],
+        tools: ['web_search'],
+      }));
+
+      expect(syntheticSearch.search).toHaveBeenCalledWith(expect.objectContaining({
+        query: 'Intro to data structures and algorithms',
+      }));
+    });
+
+    it('falls back when stalled Synthetic search times out, aborts it, and still calls generateText', async () => {
       vi.useFakeTimers();
 
       const { generateText } = await import('ai');
@@ -354,28 +395,23 @@ describe('VercelAITransport', () => {
         providerId: 'synthetic',
         tools: ['web_search'],
       }));
-      const observedCompletion = completion.then(
-        () => ({ status: 'resolved' as const }),
-        (error: unknown) => ({ status: 'rejected' as const, error }),
-      );
 
-      await vi.advanceTimersByTimeAsync(30_000);
-      const outcome = await Promise.race([
-        observedCompletion,
-        Promise.resolve({ status: 'pending' as const }),
-      ]);
+      await vi.advanceTimersByTimeAsync(60_000);
+      const result = await completion;
 
-      expect(outcome.status).toBe('rejected');
-      expect(outcome).toMatchObject({
-        error: {
-          name: 'WebSearchError',
-          provider: 'synthetic',
-          message: 'Synthetic search timed out',
-        },
+      expect(result.content).toBe('sdk response');
+      expect(result.search).toMatchObject({
+        provider: 'synthetic',
+        queryCount: 1,
+        resultCount: 0,
+        error: 'Synthetic search timed out',
       });
       expect(searchSignal).toBeInstanceOf(AbortSignal);
       expect(aborted).toBe(true);
-      expect(generateText).not.toHaveBeenCalled();
+      expect(generateText).toHaveBeenCalled();
+      const callArgs = (generateText as ReturnType<typeof vi.fn>).mock.calls[0][0];
+      const messages = callArgs.messages as Array<{ role: string; content: string }>;
+      expect(messages[messages.length - 1]?.content).toContain('Live search was unavailable');
     });
 
     it('does not run Synthetic search when web_search is absent', async () => {

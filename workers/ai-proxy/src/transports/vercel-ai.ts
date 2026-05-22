@@ -33,7 +33,7 @@ import type {
 
 const AI_SDK_MAX_RETRIES = 0;
 const AI_SDK_CALL_TIMEOUT_MS = AI_BUDGETS.requestTimeoutMs;
-const SYNTHETIC_SEARCH_TIMEOUT_MS = 30_000;
+const SYNTHETIC_SEARCH_TIMEOUT_MS = 60_000;
 const SYNTHETIC_STRUCTURED_SIZE_BUDGET = [
   '',
   '## Production Size Budget',
@@ -238,11 +238,24 @@ function deriveSyntheticSearchQuery(messages: ModelMessage[]): string {
 
   const prefix = 'Find study sources for the following topic:';
   const content = lastUserMessage.content;
-  if (content.startsWith(prefix)) {
-    return normalizeSyntheticSearchQuery(content.slice(prefix.length));
+  const topic = content.startsWith(prefix)
+    ? content.slice(prefix.length)
+    : content;
+  const metadataMarkers = [
+    '\nUser-provided URL sources',
+    '\nUser-provided text/file source previews',
+  ];
+  const markerIndex = metadataMarkers.reduce<number | undefined>((lowest, marker) => {
+    const index = topic.indexOf(marker);
+    if (index === -1) return lowest;
+    return lowest === undefined ? index : Math.min(lowest, index);
+  }, undefined);
+
+  if (markerIndex !== undefined) {
+    return normalizeSyntheticSearchQuery(topic.slice(0, markerIndex));
   }
 
-  return normalizeSyntheticSearchQuery(content);
+  return normalizeSyntheticSearchQuery(topic);
 }
 
 function formatSyntheticSearchContext(response: WebSearchResponse): string {
@@ -377,7 +390,32 @@ async function augmentSyntheticSearch(
     return { messages };
   }
 
-  const response = await searchSyntheticWithTimeout(request, messages, syntheticSearch);
+  const startedAt = Date.now();
+  let response: WebSearchResponse;
+  try {
+    response = await searchSyntheticWithTimeout(request, messages, syntheticSearch);
+  } catch (error) {
+    if (!(error instanceof WebSearchError)) {
+      throw error;
+    }
+
+    return {
+      messages: appendSyntheticSearchContextToLastUserMessage(
+        messages,
+        [
+          'Synthetic search context',
+          'Live search was unavailable. Suggest well-known authoritative public sources only; StudyForge will verify URLs before using them.',
+        ].join('\n'),
+      ),
+      search: {
+        provider: 'synthetic',
+        queryCount: 1,
+        resultCount: 0,
+        durationMs: Date.now() - startedAt,
+        error: error.message,
+      },
+    };
+  }
 
   return {
     messages: appendSyntheticSearchContextToLastUserMessage(
