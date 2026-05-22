@@ -34,6 +34,16 @@ import type {
 const AI_SDK_MAX_RETRIES = 0;
 const AI_SDK_CALL_TIMEOUT_MS = AI_BUDGETS.requestTimeoutMs;
 const SYNTHETIC_SEARCH_TIMEOUT_MS = 30_000;
+const SYNTHETIC_STRUCTURED_SIZE_BUDGET = [
+  '',
+  '## Production Size Budget',
+  'This generation runs through a latency-limited production proxy. This budget overrides any earlier full-course quiz target, flashcard estimate, or 200+ word section target.',
+  '- Keep the planned tab/topic structure, but generate at most 8 total sections.',
+  '- Generate 10 to 12 quiz questions total. Prioritize broad competency coverage over two questions per competency when those conflict.',
+  '- Generate 12 to 18 explicit top-level flashcards total. Section flashcardConfig may create additional practice cards.',
+  '- Keep section content concise and substantive. Prefer compact reference cards, tables, glossaries, and code labs over long prose.',
+  '- Return one complete, valid CourseSchema JSON object. Do not truncate.',
+].join('\n');
 
 function transformSyntheticRequestBody(body: Record<string, unknown>): Record<string, unknown> {
   const transformed = { ...body };
@@ -129,6 +139,18 @@ function mapUsage(usage: LanguageModelUsage) {
   };
 }
 
+function syntheticJsonModeProviderOptions(providerId: string) {
+  if (providerId !== 'synthetic') {
+    return undefined;
+  }
+
+  return {
+    synthetic: {
+      response_format: { type: 'json_object' },
+    },
+  };
+}
+
 function countToolCalls(result: {
   toolCalls?: ReadonlyArray<unknown>;
   steps?: ReadonlyArray<{ toolCalls?: ReadonlyArray<unknown> }>;
@@ -157,6 +179,37 @@ function buildMessages(request: TransportRequest) {
 }
 
 type ModelMessage = ReturnType<typeof buildMessages>[number];
+
+function appendToLastUserMessage(
+  messages: ModelMessage[],
+  content: string,
+): ModelMessage[] {
+  let lastUserIndex = -1;
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    if (messages[index].role === 'user') {
+      lastUserIndex = index;
+      break;
+    }
+  }
+
+  if (lastUserIndex === -1) {
+    return [
+      ...messages.map((message) => ({ ...message })),
+      { role: 'user', content },
+    ];
+  }
+
+  return messages.map((message, index) => {
+    if (index !== lastUserIndex) {
+      return { ...message };
+    }
+
+    return {
+      ...message,
+      content: `${message.content}\n${content}`,
+    };
+  });
+}
 
 export interface VercelAITransportOptions {
   syntheticSearch?: WebSearchAdapter;
@@ -212,7 +265,7 @@ function formatSyntheticSearchContext(response: WebSearchResponse): string {
   return [
     'Synthetic search context',
     'Use only the listed candidate sources below. Do not add unlisted URLs.',
-    'return only the JSON array requested by the system prompt.',
+    'Follow the response shape required by the system prompt. Do not invent a different schema.',
     '',
     candidateSources.length > 0 ? candidateSources.join('\n\n') : 'No candidate sources were found.',
   ].join('\n');
@@ -415,6 +468,40 @@ export class VercelAITransport implements Transport {
     // output is used for generation, not research, so no tools here.
     const model = getModel(request.providerId, request.apiKey, request.modelId, request.baseURL);
     const messages = buildMessages(request);
+
+    if (request.providerId === 'synthetic') {
+      // Synthetic supports OpenAI-compatible JSON object mode, but the full
+      // CourseSchema generation can exceed the upstream read window when the
+      // model follows the default full-course size targets. Keep the SDK path,
+      // cap the output shape, and validate before counting the Worker call as
+      // successful.
+      const result = await generateText({
+        model,
+        messages: appendToLastUserMessage(messages, SYNTHETIC_STRUCTURED_SIZE_BUDGET),
+        maxOutputTokens: request.maxTokens,
+        temperature: request.temperature,
+        maxRetries: AI_SDK_MAX_RETRIES,
+        timeout: { totalMs: AI_SDK_CALL_TIMEOUT_MS },
+        providerOptions: syntheticJsonModeProviderOptions(request.providerId),
+      });
+
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(result.text);
+      } catch {
+        throw new Error('Synthetic structured generation returned invalid JSON');
+      }
+      schema.parse(parsed);
+
+      return {
+        content: result.text,
+        usage: mapUsage(result.totalUsage),
+        finishReason: result.finishReason,
+        sources: extractSources(result.sources),
+        stepCount: countSteps(result),
+        toolCallCount: countToolCalls(result),
+      };
+    }
 
     const result = await generateObject({
       model,

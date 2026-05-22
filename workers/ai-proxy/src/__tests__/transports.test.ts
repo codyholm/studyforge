@@ -245,7 +245,7 @@ describe('VercelAITransport', () => {
         providerId: 'synthetic',
         apiKey: 'synthetic-key',
         baseURL: 'https://api.synthetic.new/openai/v1',
-        system: 'Return a JSON array of study sources.',
+        system: 'Return ONLY a valid JSON object with overview, themes, and candidates.',
         messages: [
           {
             role: 'user',
@@ -281,7 +281,7 @@ describe('VercelAITransport', () => {
       expect(mergedUserContent).toContain(
         'Apple documentation for URLSession and URL loading APIs.',
       );
-      expect(mergedUserContent).toContain('return only the JSON array');
+      expect(mergedUserContent).toContain('Follow the response shape required by the system prompt');
       expect(request.messages[0]?.content).toBe(originalPrompt);
       expect(result.search).toEqual({
         provider: 'synthetic',
@@ -497,10 +497,20 @@ describe('VercelAITransport', () => {
 
     it('keeps Synthetic structured output on the SDK JSON-mode path and maps completion tokens', async () => {
       const { createOpenAICompatible } = await import('@ai-sdk/openai-compatible');
+      const { generateObject, generateText, streamText } = await import('ai');
       const { z } = await import('zod');
       const schema = z.object({ title: z.string() });
 
-      await transport.generateStructured!(
+      (generateText as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
+        text: '{"title":"test"}',
+        totalUsage: { inputTokens: 15, outputTokens: 25 },
+        finishReason: 'stop',
+        toolCalls: [],
+        steps: [{ toolCalls: [] }],
+        sources: [],
+      });
+
+      const result = await transport.generateStructured!(
         createRequest({
           providerId: 'synthetic',
           modelId: 'hf:moonshotai/Kimi-K2.6',
@@ -509,12 +519,26 @@ describe('VercelAITransport', () => {
         schema,
       );
 
-      const { generateObject } = await import('ai');
-      expect(generateObject).toHaveBeenCalledWith(
+      expect(result.content).toBe('{"title":"test"}');
+      expect(generateObject).not.toHaveBeenCalled();
+      expect(streamText).not.toHaveBeenCalled();
+      expect(generateText).toHaveBeenCalledWith(
         expect.objectContaining({
           maxOutputTokens: AI_BUDGETS.generationMaxTokens,
+          maxRetries: 0,
+          timeout: { totalMs: AI_BUDGETS.requestTimeoutMs },
+          providerOptions: {
+            synthetic: {
+              response_format: { type: 'json_object' },
+            },
+          },
         }),
       );
+      const callArgs = (generateText as ReturnType<typeof vi.fn>).mock.calls[0][0] as {
+        messages: Array<{ role: string; content: string }>;
+      };
+      expect(callArgs.messages.at(-1)?.content).toContain('## Production Size Budget');
+      expect(callArgs.messages.at(-1)?.content).toContain('Generate 10 to 12 quiz questions total');
 
       const compatibleOptions = (createOpenAICompatible as ReturnType<typeof vi.fn>)
         .mock.calls[0][0] as {
@@ -536,6 +560,27 @@ describe('VercelAITransport', () => {
         max_completion_tokens: AI_BUDGETS.generationMaxTokens,
         response_format: { type: 'json_object' },
       });
+    });
+
+    it('uses generateObject for non-Synthetic structured output', async () => {
+      const { generateObject } = await import('ai');
+      const { z } = await import('zod');
+      const schema = z.object({ title: z.string() });
+
+      await transport.generateStructured!(
+        createRequest({
+          providerId: 'anthropic',
+          modelId: 'claude-sonnet',
+          maxTokens: AI_BUDGETS.generationMaxTokens,
+        }),
+        schema,
+      );
+
+      expect(generateObject).toHaveBeenCalledWith(
+        expect.objectContaining({
+          maxOutputTokens: AI_BUDGETS.generationMaxTokens,
+        }),
+      );
     });
   });
 });

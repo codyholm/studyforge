@@ -856,6 +856,73 @@ describe('handleProxyRequest', () => {
       });
     });
 
+    it('logs sanitized source verification summaries', async () => {
+      const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+      const readable = readableWords(90);
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        if (url === 'https://example.com/good') {
+          return new Response(`<html><title>Good Source</title><body>${readable}</body></html>`, {
+            status: 200,
+            headers: { 'content-type': 'text/html' },
+          });
+        }
+        return new Response('Not found', { status: 404, headers: { 'content-type': 'text/plain' } });
+      });
+
+      const res = await handleProxyRequest(
+        createSourceVerifyRequest({
+          headers: { 'X-Request-ID': 'verify-request-1' },
+          body: {
+            sources: [
+              {
+                sourceId: 'good',
+                url: 'https://example.com/good',
+                title: 'Private provided title',
+                origin: 'user',
+              },
+              {
+                sourceId: 'missing',
+                url: 'https://example.com/missing',
+                title: 'Private missing title',
+                origin: 'research',
+              },
+            ],
+          },
+        }),
+        { ...defaultEnv, APP_SECRET: 'secret123' },
+      );
+
+      expect(res.status).toBe(200);
+      const logCall = logSpy.mock.calls.find(([payload]) =>
+        typeof payload === 'object'
+        && payload !== null
+        && (payload as Record<string, unknown>).event === 'source_verify_usage',
+      );
+      expect(logCall).toBeDefined();
+
+      const payload = logCall?.[0] as Record<string, unknown>;
+      expect(payload).toMatchObject({
+        event: 'source_verify_usage',
+        status: 200,
+        authType: 'byok',
+        requestId: 'verify-request-1',
+        sourceCount: 2,
+        userSourceCount: 1,
+        researchSourceCount: 1,
+        verifiedCount: 1,
+        failedCount: 1,
+        failureReasonCounts: { unreachable: 1 },
+      });
+
+      const serializedPayload = JSON.stringify(payload);
+      expect(serializedPayload).not.toContain('https://example.com/good');
+      expect(serializedPayload).not.toContain('https://example.com/missing');
+      expect(serializedPayload).not.toContain('Private provided title');
+      expect(serializedPayload).not.toContain('Private missing title');
+      logSpy.mockRestore();
+    });
+
     it('returns 400 when the request contains more than 25 URL sources', async () => {
       const sources = Array.from({ length: 26 }, (_, index) => ({
         sourceId: `source-${index}`,
@@ -877,8 +944,10 @@ describe('handleProxyRequest', () => {
 
     it('returns 400 when source verification fields exceed explicit limits', async () => {
       const fetchSpy = vi.spyOn(globalThis, 'fetch');
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
       const res = await handleProxyRequest(
         createSourceVerifyRequest({
+          headers: { 'X-Request-ID': 'verify-rejected-1' },
           body: {
             sources: [{
               sourceId: 'oversized-title',
@@ -896,6 +965,18 @@ describe('handleProxyRequest', () => {
       expect(body.error).toBe('Source verification field too large');
       expect(fetchSpy).not.toHaveBeenCalled();
       expect(rateLimit.checkSourceVerificationRateLimit).not.toHaveBeenCalled();
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          event: 'source_verify_rejected',
+          status: 400,
+          authType: 'byok',
+          requestId: 'verify-rejected-1',
+          errorKind: 'field-too-large',
+        }),
+      );
+      expect(JSON.stringify(warnSpy.mock.calls)).not.toContain('https://example.com/article');
+      expect(JSON.stringify(warnSpy.mock.calls)).not.toContain('oversized-title');
+      warnSpy.mockRestore();
     });
 
     it('returns 413 when the source verification request body is too large', async () => {
@@ -1090,6 +1171,7 @@ describe('handleProxyRequest', () => {
 
     it('returns 429 when source verification utility throttling rejects the request', async () => {
       const fetchSpy = vi.spyOn(globalThis, 'fetch');
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
       vi.mocked(rateLimit.checkSourceVerificationRateLimit).mockResolvedValueOnce({
         allowed: false,
         reason: 'Source verification limit exceeded.',
@@ -1109,6 +1191,18 @@ describe('handleProxyRequest', () => {
         details: 'Source verification limit exceeded.',
       });
       expect(fetchSpy).not.toHaveBeenCalled();
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          event: 'source_verify_rejected',
+          status: 429,
+          authType: 'byok',
+          errorKind: 'throttled',
+          sourceCount: 1,
+          userSourceCount: 1,
+          researchSourceCount: 0,
+        }),
+      );
+      warnSpy.mockRestore();
     });
 
     it('does not call generation quota helpers for /v1/source/verify', async () => {
@@ -1189,6 +1283,7 @@ describe('handleProxyRequest', () => {
       const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
         new Response('<html><body>Hello</body></html>', { status: 200 }),
       );
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
       vi.mocked(rateLimit.checkSourceVerificationRateLimit).mockResolvedValueOnce({
         allowed: false,
         reason: 'Source verification limit exceeded.',
@@ -1213,9 +1308,51 @@ describe('handleProxyRequest', () => {
       );
       expect(rateLimit.checkRateLimit).not.toHaveBeenCalled();
       expect(rateLimit.recordUsage).not.toHaveBeenCalled();
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          event: 'source_scrape_rejected',
+          status: 429,
+          authType: 'byok',
+          errorKind: 'throttled',
+        }),
+      );
+      warnSpy.mockRestore();
+    });
+
+    it('caps /v1/scrape request bodies before parsing JSON', async () => {
+      const fetchSpy = vi.spyOn(globalThis, 'fetch');
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const req = new Request('http://localhost:8787/v1/scrape', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Device-ID': 'test-device',
+          'X-Auth-Type': 'byok',
+          'X-BYOK-Key': 'test-api-key',
+          'X-Request-ID': 'scrape-too-large-1',
+        },
+        body: 'x'.repeat((16 * 1024) + 1),
+      });
+
+      const res = await handleProxyRequest(req, defaultEnv);
+
+      expect(res.status).toBe(413);
+      await expect(res.json()).resolves.toMatchObject({ error: 'Scrape body too large' });
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          event: 'source_scrape_rejected',
+          status: 413,
+          authType: 'byok',
+          requestId: 'scrape-too-large-1',
+          errorKind: 'body-too-large',
+        }),
+      );
+      warnSpy.mockRestore();
     });
 
     it('uses utility throttling without recording generation usage for successful /v1/scrape requests', async () => {
+      const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
       const readable = readableWords(90);
       vi.spyOn(globalThis, 'fetch').mockResolvedValue(
         new Response(`<html><title>Example &amp; Title</title><body>Hello <b>world</b> ${readable}</body></html>`, {
@@ -1225,6 +1362,7 @@ describe('handleProxyRequest', () => {
       );
       const req = createRequest({
         path: '/v1/scrape',
+        headers: { 'X-Request-ID': 'scrape-request-1' },
         body: { url: 'https://example.com' },
       });
 
@@ -1242,6 +1380,31 @@ describe('handleProxyRequest', () => {
       );
       expect(rateLimit.checkRateLimit).not.toHaveBeenCalled();
       expect(rateLimit.recordUsage).not.toHaveBeenCalled();
+
+      const logCall = logSpy.mock.calls.find(([payload]) =>
+        typeof payload === 'object'
+        && payload !== null
+        && (payload as Record<string, unknown>).event === 'source_scrape_usage',
+      );
+      expect(logCall).toBeDefined();
+
+      const payload = logCall?.[0] as Record<string, unknown>;
+      expect(payload).toMatchObject({
+        event: 'source_scrape_usage',
+        status: 200,
+        authType: 'byok',
+        requestId: 'scrape-request-1',
+        ok: true,
+        finalUrlChanged: false,
+        contentType: 'text/html',
+      });
+      expect(payload.textChars).toEqual(expect.any(Number));
+
+      const serializedPayload = JSON.stringify(payload);
+      expect(serializedPayload).not.toContain('https://example.com');
+      expect(serializedPayload).not.toContain('Example & Title');
+      expect(serializedPayload).not.toContain('Hello world');
+      logSpy.mockRestore();
     });
 
     it('rejects full scrape responses with too little readable text', async () => {
@@ -1364,11 +1527,13 @@ describe('handleProxyRequest', () => {
     it('returns 503 when research is disabled and request is research', async () => {
       const req = createRequest({
         body: {
+          stage: 'research',
           providerId: 'google',
           modelId: 'gemini-2.0-flash',
           request: {
-            system: 'Find supplementary material',
+            system: 'Return ONLY a valid JSON research report.',
             messages: [{ role: 'user', content: 'Hello' }],
+            tools: ['web_search'],
           },
         },
       });

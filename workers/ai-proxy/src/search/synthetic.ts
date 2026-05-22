@@ -11,7 +11,7 @@ export const SYNTHETIC_SEARCH_MAX_RESULTS = 8;
 export const SYNTHETIC_SEARCH_MAX_QUERY_CHARS = 500;
 export const SYNTHETIC_SEARCH_MAX_SNIPPET_CHARS = 700;
 export const SYNTHETIC_SEARCH_MAX_PUBLISHED_CHARS = 100;
-export const SYNTHETIC_SEARCH_MAX_RESPONSE_CHARS = 100_000;
+export const SYNTHETIC_SEARCH_MAX_RESPONSE_CHARS = 1_000_000;
 export const SYNTHETIC_SEARCH_MAX_ERROR_CHARS = 1_000;
 
 const SYNTHETIC_SEARCH_DEFAULT_BASE_URL = 'https://api.synthetic.new/openai/v1';
@@ -43,6 +43,8 @@ const syntheticSearchResponseSchema = z.object({
   results: z.array(syntheticSearchResultSchema).optional(),
 }).passthrough();
 
+const defaultFetch: typeof fetch = (input, init) => fetch(input, init);
+
 export function syntheticSearchEndpoint(baseURL: string): string {
   let parsedURL: URL;
 
@@ -58,7 +60,7 @@ export function syntheticSearchEndpoint(baseURL: string): string {
 export class SyntheticSearchAdapter implements WebSearchAdapter {
   private readonly fetchImpl: typeof fetch;
 
-  constructor(fetchImpl: typeof fetch = fetch) {
+  constructor(fetchImpl: typeof fetch = defaultFetch) {
     this.fetchImpl = fetchImpl;
   }
 
