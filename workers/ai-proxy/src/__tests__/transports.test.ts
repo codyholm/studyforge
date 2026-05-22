@@ -396,7 +396,7 @@ describe('VercelAITransport', () => {
         tools: ['web_search'],
       }));
 
-      await vi.advanceTimersByTimeAsync(60_000);
+      await vi.advanceTimersByTimeAsync(AI_BUDGETS.requestTimeoutMs);
       const result = await completion;
 
       expect(result.content).toBe('sdk response');
