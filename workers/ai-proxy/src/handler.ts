@@ -292,6 +292,7 @@ function logCompletionUsage(options: {
     searchQueryCount: result.search?.queryCount ?? 0,
     searchResultCount: result.search?.resultCount ?? 0,
     searchDurationMs: result.search?.durationMs,
+    searchError: result.search?.error,
     stepCount: result.stepCount ?? 1,
     inputTokens: usage.inputTokens,
     outputTokens: usage.outputTokens,

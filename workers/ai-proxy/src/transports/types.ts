@@ -15,6 +15,7 @@ export interface TransportSearchMetadata {
   queryCount: number;
   resultCount: number;
   durationMs: number;
+  error?: string;
 }
 
 export interface TransportRequest {
