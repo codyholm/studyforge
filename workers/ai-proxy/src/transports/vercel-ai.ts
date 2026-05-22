@@ -33,7 +33,10 @@ import type {
 
 const AI_SDK_MAX_RETRIES = 0;
 const AI_SDK_CALL_TIMEOUT_MS = AI_BUDGETS.requestTimeoutMs;
-const SYNTHETIC_SEARCH_TIMEOUT_MS = 60_000;
+// Search happens before the AI SDK call, so it needs its own abort guard.
+// Keep that guard aligned with the app/proxy request budget instead of a
+// short web-search-specific timeout.
+const SYNTHETIC_SEARCH_TIMEOUT_MS = AI_BUDGETS.requestTimeoutMs;
 const SYNTHETIC_STRUCTURED_SIZE_BUDGET = [
   '',
   '## Production Size Budget',
