@@ -444,6 +444,9 @@ export class VercelAITransport implements Transport {
     const tools = buildWebSearchTools(request.providerId, request.apiKey, wantsWebSearch);
     const messages = buildMessages(request);
     const augmentedSearch = await augmentSyntheticSearch(request, messages, this.syntheticSearch);
+    const providerOptions = request.responseFormat === 'json'
+      ? syntheticJsonModeProviderOptions(request.providerId)
+      : undefined;
 
     const result = await generateText({
       model,
@@ -453,6 +456,7 @@ export class VercelAITransport implements Transport {
       maxRetries: AI_SDK_MAX_RETRIES,
       timeout: { totalMs: AI_SDK_CALL_TIMEOUT_MS },
       ...(tools ? { tools } : {}),
+      ...(providerOptions ? { providerOptions } : {}),
     });
 
     return {
