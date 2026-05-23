@@ -894,15 +894,31 @@ describe('handleProxyRequest', () => {
       );
 
       expect(res.status).toBe(200);
-      const logCall = logSpy.mock.calls.find(([payload]) =>
+      const startedLogCall = logSpy.mock.calls.find(([payload]) =>
+        typeof payload === 'object'
+        && payload !== null
+        && (payload as Record<string, unknown>).event === 'source_verify_started',
+      );
+      expect(startedLogCall).toBeDefined();
+      const startedPayload = startedLogCall?.[0] as Record<string, unknown>;
+      expect(startedPayload).toMatchObject({
+        event: 'source_verify_started',
+        authType: 'byok',
+        requestId: 'verify-request-1',
+        sourceCount: 2,
+        userSourceCount: 1,
+        researchSourceCount: 1,
+      });
+
+      const usageLogCall = logSpy.mock.calls.find(([payload]) =>
         typeof payload === 'object'
         && payload !== null
         && (payload as Record<string, unknown>).event === 'source_verify_usage',
       );
-      expect(logCall).toBeDefined();
+      expect(usageLogCall).toBeDefined();
 
-      const payload = logCall?.[0] as Record<string, unknown>;
-      expect(payload).toMatchObject({
+      const usagePayload = usageLogCall?.[0] as Record<string, unknown>;
+      expect(usagePayload).toMatchObject({
         event: 'source_verify_usage',
         status: 200,
         authType: 'byok',
@@ -915,11 +931,11 @@ describe('handleProxyRequest', () => {
         failureReasonCounts: { unreachable: 1 },
       });
 
-      const serializedPayload = JSON.stringify(payload);
-      expect(serializedPayload).not.toContain('https://example.com/good');
-      expect(serializedPayload).not.toContain('https://example.com/missing');
-      expect(serializedPayload).not.toContain('Private provided title');
-      expect(serializedPayload).not.toContain('Private missing title');
+      const serializedLogCalls = JSON.stringify(logSpy.mock.calls);
+      expect(serializedLogCalls).not.toContain('https://example.com/good');
+      expect(serializedLogCalls).not.toContain('https://example.com/missing');
+      expect(serializedLogCalls).not.toContain('Private provided title');
+      expect(serializedLogCalls).not.toContain('Private missing title');
       logSpy.mockRestore();
     });
 

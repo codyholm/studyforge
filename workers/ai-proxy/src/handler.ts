@@ -361,6 +361,21 @@ function logSourceVerifyUsage(options: {
   });
 }
 
+function logSourceVerifyStarted(options: {
+  context: RequestContext;
+  request: SourceVerifyRequest;
+  durationMs: number;
+}) {
+  console.log({
+    event: 'source_verify_started',
+    authType: options.context.authType,
+    requestId: options.context.requestId,
+    sourceCount: options.request.sources.length,
+    ...sourceOriginCounts(options.request.sources),
+    durationMs: options.durationMs,
+  });
+}
+
 function logSourceVerifyRejection(options: {
   context: RequestContext;
   request?: SourceVerifyRequest;
@@ -601,7 +616,17 @@ function completionErrorPayload(summary: CompletionErrorSummary, adminBypass: bo
   };
 }
 
-function authenticateAppRequest(request: Request, env: ProxyEnv): Response | null {
+async function timingSafeEqualText(left: string, right: string): Promise<boolean> {
+  const encoder = new TextEncoder();
+  const [leftDigest, rightDigest] = await Promise.all([
+    crypto.subtle.digest('SHA-256', encoder.encode(left)),
+    crypto.subtle.digest('SHA-256', encoder.encode(right)),
+  ]);
+
+  return timingSafeEqualDigest(leftDigest, rightDigest);
+}
+
+async function authenticateAppRequest(request: Request, env: ProxyEnv): Promise<Response | null> {
   const appSecret = env.APP_SECRET;
   if (!appSecret) {
     return null;
@@ -609,7 +634,7 @@ function authenticateAppRequest(request: Request, env: ProxyEnv): Response | nul
 
   const authHeader = request.headers.get('Authorization');
   const token = authHeader?.startsWith('Bearer ') ? authHeader.slice(7) : null;
-  if (token !== appSecret) {
+  if (!await timingSafeEqualText(token ?? '', appSecret)) {
     return json(401, { error: 'Unauthorized' });
   }
 
@@ -702,8 +727,8 @@ function getDiagnosticHeaders(request: Request): DiagnosticHeaders {
   };
 }
 
-function authenticateDiagnosticRequest(request: Request, env: ProxyEnv): RequestContext | Response {
-  const authError = authenticateAppRequest(request, env);
+async function authenticateDiagnosticRequest(request: Request, env: ProxyEnv): Promise<RequestContext | Response> {
+  const authError = await authenticateAppRequest(request, env);
   if (authError) {
     return authError;
   }
@@ -740,7 +765,7 @@ async function handleDiagnostic(request: Request, env: ProxyEnv, url: URL): Prom
     return json(405, { error: 'Method not allowed' });
   }
 
-  const access = authenticateDiagnosticRequest(request, env);
+  const access = await authenticateDiagnosticRequest(request, env);
   if (access instanceof Response) {
     return access;
   }
@@ -769,7 +794,7 @@ async function handleDiagnostic(request: Request, env: ProxyEnv, url: URL): Prom
 }
 
 async function enforceRequestAccess(request: Request, env: ProxyEnv): Promise<RequestContext | Response> {
-  const authError = authenticateAppRequest(request, env);
+  const authError = await authenticateAppRequest(request, env);
   if (authError) {
     return authError;
   }
@@ -803,7 +828,7 @@ async function enforceRequestAccess(request: Request, env: ProxyEnv): Promise<Re
 }
 
 async function authenticateUtilityRequest(request: Request, env: ProxyEnv): Promise<RequestContext | Response> {
-  const authError = authenticateAppRequest(request, env);
+  const authError = await authenticateAppRequest(request, env);
   if (authError) {
     return authError;
   }
@@ -1220,6 +1245,11 @@ export async function handleProxyRequest(request: Request, env: ProxyEnv): Promi
     }
 
     try {
+      logSourceVerifyStarted({
+        context: sourceAccess,
+        request: sourceVerifyRequest,
+        durationMs: Date.now() - completionStartedAt,
+      });
       const response = await verifySourceUrls(sourceVerifyRequest);
       logSourceVerifyUsage({
         context: sourceAccess,
