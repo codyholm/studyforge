@@ -77,6 +77,14 @@ vi.mock('../transports/vercel-ai.js', () => ({
           statusCode: 504,
           code: 'gateway_timeout',
           isRetryable: true,
+          url: 'https://api.synthetic.new/openai/v1/chat/completions?prompt=Generate%20secret%20prompt',
+          responseHeaders: {
+            'cf-ray': 'test-ray-123-SEA',
+            'content-type': 'application/json',
+            server: 'cloudflare',
+            authorization: 'Bearer should-not-log',
+            'set-cookie': 'session=should-not-log',
+          },
           responseBody: JSON.stringify({
             error: 'provider timeout',
             prompt: 'Generate secret prompt',
@@ -1809,11 +1817,21 @@ describe('handleProxyRequest', () => {
         statusCode: 504,
         code: 'gateway_timeout',
         isRetryable: true,
+        upstreamUrlHost: 'api.synthetic.new',
+        upstreamUrlPath: '/openai/v1/chat/completions',
+        upstreamResponseHeaders: {
+          'cf-ray': 'test-ray-123-SEA',
+          'content-type': 'application/json',
+          server: 'cloudflare',
+        },
         responseBodySnippet: '{"error":"[redacted]"}',
       });
       expect(JSON.stringify(payload)).not.toContain('Generate secret prompt');
       expect(JSON.stringify(payload)).not.toContain('Private source title');
       expect(JSON.stringify(payload)).not.toContain('Private source text');
+      expect(JSON.stringify(payload)).not.toContain('authorization');
+      expect(JSON.stringify(payload)).not.toContain('should-not-log');
+      expect(JSON.stringify(payload)).not.toContain('set-cookie');
       errorSpy.mockRestore();
     });
 
