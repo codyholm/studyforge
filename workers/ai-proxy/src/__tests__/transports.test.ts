@@ -369,6 +369,56 @@ describe('VercelAITransport', () => {
       }));
     });
 
+    it('does not run Synthetic search for providers with native web search tools', async () => {
+      const { generateText } = await import('ai');
+      const { VercelAITransport } = await import('../transports/vercel-ai.js');
+      const syntheticSearch: WebSearchAdapter = {
+        search: vi.fn(),
+      };
+
+      transport = new VercelAITransport({ syntheticSearch });
+      await transport.complete(createRequest({
+        providerId: 'openai',
+        tools: ['web_search'],
+      }));
+
+      expect(syntheticSearch.search).not.toHaveBeenCalled();
+      expect(generateText).toHaveBeenCalledWith(
+        expect.objectContaining({
+          tools: { web_search: mockOpenAIWebSearch },
+        }),
+      );
+    });
+
+    it('uses Synthetic JSON mode for JSON complete requests', async () => {
+      const { generateText } = await import('ai');
+      await transport.complete(createRequest({
+        providerId: 'synthetic',
+        responseFormat: 'json',
+      }));
+
+      expect(generateText).toHaveBeenCalledWith(
+        expect.objectContaining({
+          providerOptions: {
+            synthetic: {
+              response_format: { type: 'json_object' },
+            },
+          },
+        }),
+      );
+    });
+
+    it('does not set Synthetic JSON mode for non-Synthetic JSON complete requests', async () => {
+      const { generateText } = await import('ai');
+      await transport.complete(createRequest({
+        providerId: 'openai',
+        responseFormat: 'json',
+      }));
+
+      const callArgs = (generateText as ReturnType<typeof vi.fn>).mock.calls[0][0];
+      expect(callArgs.providerOptions).toBeUndefined();
+    });
+
     it('falls back when stalled Synthetic search times out, aborts it, and still calls generateText', async () => {
       vi.useFakeTimers();
 

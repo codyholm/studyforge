@@ -361,6 +361,21 @@ function logSourceVerifyUsage(options: {
   });
 }
 
+function logSourceVerifyStarted(options: {
+  context: RequestContext;
+  request: SourceVerifyRequest;
+  durationMs: number;
+}) {
+  console.log({
+    event: 'source_verify_started',
+    authType: options.context.authType,
+    requestId: options.context.requestId,
+    sourceCount: options.request.sources.length,
+    ...sourceOriginCounts(options.request.sources),
+    durationMs: options.durationMs,
+  });
+}
+
 function logSourceVerifyRejection(options: {
   context: RequestContext;
   request?: SourceVerifyRequest;
@@ -452,6 +467,9 @@ interface CompletionErrorSummary {
   code?: string;
   type?: string;
   isRetryable?: boolean;
+  upstreamUrlHost?: string;
+  upstreamUrlPath?: string;
+  upstreamResponseHeaders?: Record<string, string>;
   responseBodySnippet?: string;
 }
 
@@ -462,6 +480,11 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 function stringField(source: Record<string, unknown> | undefined, key: string): string | undefined {
   const value = source?.[key];
   return typeof value === 'string' && value.trim() ? value : undefined;
+}
+
+function recordField(source: Record<string, unknown> | undefined, key: string): Record<string, unknown> | undefined {
+  const value = source?.[key];
+  return isRecord(value) ? value : undefined;
 }
 
 function numberField(source: Record<string, unknown> | undefined, key: string): number | undefined {
@@ -477,6 +500,73 @@ function booleanField(source: Record<string, unknown> | undefined, key: string):
 function snippet(value: string | undefined): string | undefined {
   if (!value) return undefined;
   return value.length > 1_000 ? `${value.slice(0, 1_000)}...` : value;
+}
+
+function boundedHeaderValue(value: unknown): string | undefined {
+  if (typeof value !== 'string' && typeof value !== 'number' && typeof value !== 'boolean') {
+    return undefined;
+  }
+
+  const text = String(value).trim();
+  if (!text) return undefined;
+  return text.length > 500 ? `${text.slice(0, 500)}...` : text;
+}
+
+const SAFE_UPSTREAM_ERROR_HEADER_KEYS = new Set([
+  'cf-ray',
+  'content-type',
+  'date',
+  'retry-after',
+  'server',
+  'via',
+  'x-envoy-upstream-service-time',
+  'x-request-id',
+  'x-ratelimit-limit',
+  'x-ratelimit-remaining',
+  'x-ratelimit-reset',
+  'x-ratelimit-reset-requests',
+  'x-ratelimit-reset-tokens',
+]);
+
+function safeUpstreamResponseHeaders(
+  ...sources: Array<Record<string, unknown> | undefined>
+): Record<string, string> | undefined {
+  const headers = sources
+    .map((source) => recordField(source, 'responseHeaders'))
+    .find((candidate) => candidate && Object.keys(candidate).length > 0);
+  if (!headers) return undefined;
+
+  const safeHeaders: Record<string, string> = {};
+  for (const [key, value] of Object.entries(headers)) {
+    const normalizedKey = key.toLowerCase();
+    if (!SAFE_UPSTREAM_ERROR_HEADER_KEYS.has(normalizedKey)) {
+      continue;
+    }
+
+    const safeValue = boundedHeaderValue(value);
+    if (safeValue) {
+      safeHeaders[normalizedKey] = safeValue;
+    }
+  }
+
+  return Object.keys(safeHeaders).length > 0 ? safeHeaders : undefined;
+}
+
+function safeUpstreamUrlParts(rawUrl: string | undefined): {
+  upstreamUrlHost?: string;
+  upstreamUrlPath?: string;
+} {
+  if (!rawUrl) return {};
+
+  try {
+    const url = new URL(rawUrl);
+    return {
+      upstreamUrlHost: url.host,
+      upstreamUrlPath: url.pathname,
+    };
+  } catch {
+    return {};
+  }
 }
 
 const SAFE_ERROR_BODY_KEYS = new Set([
@@ -545,6 +635,9 @@ function summarizeCompletionError(error: unknown): CompletionErrorSummary {
   const errorMessage = error instanceof Error
     ? error.message
     : stringField(record, 'message') ?? String(error);
+  const upstreamUrl = stringField(record, 'url')
+    ?? stringField(data, 'url')
+    ?? stringField(cause, 'url');
 
   return {
     errorName,
@@ -559,6 +652,8 @@ function summarizeCompletionError(error: unknown): CompletionErrorSummary {
     code: stringField(record, 'code') ?? stringField(data, 'code') ?? stringField(cause, 'code'),
     type: stringField(record, 'type') ?? stringField(data, 'type') ?? stringField(cause, 'type'),
     isRetryable: booleanField(record, 'isRetryable') ?? booleanField(cause, 'isRetryable'),
+    ...safeUpstreamUrlParts(upstreamUrl),
+    upstreamResponseHeaders: safeUpstreamResponseHeaders(record, data, cause),
     responseBodySnippet: snippet(
       sanitizeErrorBodySnippet(
         stringField(record, 'responseBodySnippet')
@@ -601,7 +696,17 @@ function completionErrorPayload(summary: CompletionErrorSummary, adminBypass: bo
   };
 }
 
-function authenticateAppRequest(request: Request, env: ProxyEnv): Response | null {
+async function timingSafeEqualText(left: string, right: string): Promise<boolean> {
+  const encoder = new TextEncoder();
+  const [leftDigest, rightDigest] = await Promise.all([
+    crypto.subtle.digest('SHA-256', encoder.encode(left)),
+    crypto.subtle.digest('SHA-256', encoder.encode(right)),
+  ]);
+
+  return timingSafeEqualDigest(leftDigest, rightDigest);
+}
+
+async function authenticateAppRequest(request: Request, env: ProxyEnv): Promise<Response | null> {
   const appSecret = env.APP_SECRET;
   if (!appSecret) {
     return null;
@@ -609,7 +714,7 @@ function authenticateAppRequest(request: Request, env: ProxyEnv): Response | nul
 
   const authHeader = request.headers.get('Authorization');
   const token = authHeader?.startsWith('Bearer ') ? authHeader.slice(7) : null;
-  if (token !== appSecret) {
+  if (!await timingSafeEqualText(token ?? '', appSecret)) {
     return json(401, { error: 'Unauthorized' });
   }
 
@@ -702,8 +807,8 @@ function getDiagnosticHeaders(request: Request): DiagnosticHeaders {
   };
 }
 
-function authenticateDiagnosticRequest(request: Request, env: ProxyEnv): RequestContext | Response {
-  const authError = authenticateAppRequest(request, env);
+async function authenticateDiagnosticRequest(request: Request, env: ProxyEnv): Promise<RequestContext | Response> {
+  const authError = await authenticateAppRequest(request, env);
   if (authError) {
     return authError;
   }
@@ -740,7 +845,7 @@ async function handleDiagnostic(request: Request, env: ProxyEnv, url: URL): Prom
     return json(405, { error: 'Method not allowed' });
   }
 
-  const access = authenticateDiagnosticRequest(request, env);
+  const access = await authenticateDiagnosticRequest(request, env);
   if (access instanceof Response) {
     return access;
   }
@@ -769,7 +874,7 @@ async function handleDiagnostic(request: Request, env: ProxyEnv, url: URL): Prom
 }
 
 async function enforceRequestAccess(request: Request, env: ProxyEnv): Promise<RequestContext | Response> {
-  const authError = authenticateAppRequest(request, env);
+  const authError = await authenticateAppRequest(request, env);
   if (authError) {
     return authError;
   }
@@ -803,7 +908,7 @@ async function enforceRequestAccess(request: Request, env: ProxyEnv): Promise<Re
 }
 
 async function authenticateUtilityRequest(request: Request, env: ProxyEnv): Promise<RequestContext | Response> {
-  const authError = authenticateAppRequest(request, env);
+  const authError = await authenticateAppRequest(request, env);
   if (authError) {
     return authError;
   }
@@ -1220,6 +1325,11 @@ export async function handleProxyRequest(request: Request, env: ProxyEnv): Promi
     }
 
     try {
+      logSourceVerifyStarted({
+        context: sourceAccess,
+        request: sourceVerifyRequest,
+        durationMs: Date.now() - completionStartedAt,
+      });
       const response = await verifySourceUrls(sourceVerifyRequest);
       logSourceVerifyUsage({
         context: sourceAccess,
