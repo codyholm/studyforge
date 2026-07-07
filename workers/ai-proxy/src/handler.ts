@@ -6,7 +6,7 @@ import {
   recordUsage,
 } from './rate-limit.js';
 import { strFromU8, unzipSync } from 'fflate';
-import { resolveProviderRoute } from './providers.js';
+import { isKnownProviderId, resolveProviderRoute } from './providers.js';
 import { VercelAITransport } from './transports/vercel-ai.js';
 import { FetchTransport } from './transports/fetch.js';
 import { PreNormalizationCourseSchemaSchema } from '../../../data/schema/course.schema.js';
@@ -140,6 +140,19 @@ function normalizePayload(value: unknown): ProxyCompletionRequest | null {
 
   const payload = value as Partial<ProxyCompletionRequest>;
   if (!payload.providerId || !payload.modelId || !payload.request) {
+    return null;
+  }
+
+  // providerId is validated input, not an entitlement allowlist — it
+  // rejects unrecognized/forged ids (typos, probing) before they can reach
+  // resolveProviderRoute()'s default-branch Synthetic fallthrough, which
+  // otherwise skips the required Synthetic max_tokens transform for a
+  // non-Synthetic, non-{anthropic,google,openai} id. Legitimate clients only
+  // ever send one of the four known ids (constants/routing.ts + BYOK provider
+  // set), so no real client changes behavior. Which of these ids are actually
+  // approved per deployment environment is a separate, human decision — see
+  // the provider set shared with the mobile client.
+  if (!isKnownProviderId(payload.providerId)) {
     return null;
   }
 

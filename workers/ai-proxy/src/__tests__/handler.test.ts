@@ -218,13 +218,23 @@ vi.mock('../rate-limit.js', () => ({
   recordUsage: vi.fn(),
 }));
 
-vi.mock('../providers.js', () => ({
-  resolveProviderRoute: vi.fn((providerId: string) => ({
-    providerId,
-    baseURL: 'https://api.anthropic.com',
-    apiKey: 'test-key',
-  })),
-}));
+vi.mock('../providers.js', () => {
+  // Mirrors providers.ts's real KNOWN_PROVIDER_IDS. This file fully mocks
+  // ../providers.js, so nothing pins this literal to the real export the way
+  // providers.test.ts pins the actual array — if providers.ts's KNOWN_PROVIDER_IDS
+  // ever changes, this literal must be updated too.
+  const knownProviderIds = ['synthetic', 'anthropic', 'google', 'openai'];
+  return {
+    resolveProviderRoute: vi.fn((providerId: string) => ({
+      providerId,
+      baseURL: 'https://api.anthropic.com',
+      apiKey: 'test-key',
+    })),
+    KNOWN_PROVIDER_IDS: knownProviderIds,
+    isKnownProviderId: (value: unknown) =>
+      typeof value === 'string' && knownProviderIds.includes(value),
+  };
+});
 
 function createRequest(options: {
   method?: string;
@@ -437,6 +447,19 @@ describe('handleProxyRequest', () => {
       const req = createRequest({ body: { providerId: 'anthropic' } });
       const res = await handleProxyRequest(req, defaultEnv);
       expect(res.status).toBe(400);
+    });
+
+    it('returns 400 for an unrecognized providerId (provider enum validation)', async () => {
+      const req = createRequest({
+        body: {
+          providerId: 'nonsense',
+          modelId: 'claude-sonnet',
+          request: { messages: [{ role: 'user', content: 'Hello' }] },
+        },
+      });
+      const res = await handleProxyRequest(req, defaultEnv);
+      expect(res.status).toBe(400);
+      await expect(res.json()).resolves.toEqual({ error: 'Malformed payload' });
     });
 
     it('returns a Worker HTTP error for a malformed network diagnostic completion probe', async () => {

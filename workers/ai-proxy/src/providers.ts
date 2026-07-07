@@ -7,6 +7,19 @@ export interface ProviderRoute {
   apiKey: string;
 }
 
+// The explicit provider set is shared with the mobile client.
+// The mobile app mirrors this same set. handler.ts's normalizePayload() rejects any
+// providerId outside this set at the wire (400 Malformed payload) before it
+// ever reaches resolveProviderRoute() below.
+export const KNOWN_PROVIDER_IDS = ['synthetic', 'anthropic', 'google', 'openai'] as const;
+
+export type KnownProviderId = (typeof KNOWN_PROVIDER_IDS)[number];
+
+export function isKnownProviderId(value: unknown): value is KnownProviderId {
+  return typeof value === 'string'
+    && (KNOWN_PROVIDER_IDS as readonly string[]).includes(value);
+}
+
 const DEFAULT_SYNTHETIC_BASE_URL = 'https://api.synthetic.new/openai/v1';
 const DEFAULT_ANTHROPIC_BASE_URL = 'https://api.anthropic.com';
 const DEFAULT_GOOGLE_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta/openai';
@@ -22,6 +35,10 @@ function baseURLForProvider(providerId: string, env: ProxyEnv): string {
   if (providerId === 'openai') {
     return normalizeBaseURL(env.OPENAI_BASE_URL ?? DEFAULT_OPENAI_BASE_URL);
   }
+  // Default/unrecognized branch: unreachable via the wire now that
+  // normalizePayload() enum-validates providerId, but retained as
+  // defense-in-depth for any caller that reaches this module directly
+  // (tests, future non-HTTP callers) — falls through to Synthetic.
   return normalizeBaseURL(env.SYNTHETIC_BASE_URL ?? DEFAULT_SYNTHETIC_BASE_URL);
 }
 
@@ -44,6 +61,8 @@ function proxyApiKeyForProvider(providerId: string, env: ProxyEnv): string {
     }
     return env.OPENAI_KEY;
   }
+  // Default/unrecognized branch: same defense-in-depth note as
+  // baseURLForProvider above — unreachable via the wire after validation.
   if (!env.SYNTHETIC_API_KEY) {
     throw new Error('Missing SYNTHETIC_API_KEY for proxy-authenticated requests.');
   }

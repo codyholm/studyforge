@@ -22,15 +22,32 @@ npm run deploy
 ## Environment variables
 
 - `PORT` default `8787`
-- `SYNTHETIC_API_KEY` for Synthetic API routing
+
+Provider keys/base URLs — one pair per known `providerId` (`synthetic` | `anthropic` |
+`google` | `openai`, enum-validated at the wire, see `src/providers.ts`). Which of these
+are actually *approved* to be configured on a given deployment (dev / internal TestFlight
+/ production) is a separate operational decision
+("Provider set per environment"). BYOK requests never use these server-side
+keys; they use the client-supplied `X-BYOK-Key` verbatim instead.
+
+- `SYNTHETIC_API_KEY` — required. Every non-BYOK stage routes to Synthetic by default (`constants/routing.ts`), so this is the one key every environment needs configured server-side.
 - `SYNTHETIC_BASE_URL` default `https://api.synthetic.new/openai/v1`
-- `OPENAI_KEY` (optional)
+- `ANTHROPIC_KEY` — only needed if `anthropic` is approved for *server-side* (non-BYOK) routing in that environment. Currently no routing table stage sends `providerId: 'anthropic'` outside BYOK.
+- `ANTHROPIC_BASE_URL` default `https://api.anthropic.com`
+- `GOOGLE_KEY` — only needed if `google` is approved for server-side routing in that environment. Same BYOK-only caveat as above.
+- `GOOGLE_BASE_URL` default `https://generativelanguage.googleapis.com/v1beta/openai`
+- `OPENAI_KEY` — only needed if `openai` is approved for server-side routing in that environment. Same BYOK-only caveat as above.
 - `OPENAI_BASE_URL` default `https://api.openai.com/v1`
 - `APP_SECRET` (optional) is compared, timing-safe, against the client's `Authorization: Bearer <value>`. That client value is the **public app identifier** (`EXPO_PUBLIC_PROXY_APP_KEY`, with `EXPO_PUBLIC_PROXY_SECRET` still honored for build back-compat) — it is bundled into the app binary and is therefore client-extractable, **not a real secret boundary**. The check is retained only as a coarse filter against drive-by traffic. If `APP_SECRET` is unset the check is skipped entirely. If you do set `EXPO_PUBLIC_PROXY_APP_KEY` on the client, it must match this Worker's `APP_SECRET` exactly or every request 401s; the safe default is leaving it unset so the client falls back to the existing `EXPO_PUBLIC_PROXY_SECRET`. A real auth mechanism (server-issued token / signed nonce / attestation) would be a separate wire protocol and a separate roadmap item
 - `ADMIN_SECRET` enables the internal `X-Admin-Bypass` debugging path. Matching requests skip proxy rate limiting and receive the upstream provider error message instead of the masked `Proxy request failed` response. The app-side bypass controls are exposed only when `EXPO_PUBLIC_ENABLE_ADMIN_BYPASS=true`; the matching secret is entered at runtime and stored in SecureStore, not bundled into the client build.
 - `TRANSPORT_OVERRIDE=fetch` (optional emergency fallback) bypasses the AI SDK transport and calls provider APIs directly.
 - `PROXY_DISABLE_STREAMING=true` disables stream requests
 - `PROXY_DISABLE_RESEARCH=true` blocks research stage requests
+
+Cloudflare Workers secrets (`wrangler secret put/list/delete`) are configured directly on
+the deployed Worker and are never stored in `wrangler.toml` or this repo — inventorying and
+reconciling them against the approved-provider matrix is a live operator action, not a code
+change.
 
 Synthetic uses the AI SDK OpenAI-compatible transport. The request body is
 adapted for Synthetic's chat completions shape by sending `max_tokens` as
