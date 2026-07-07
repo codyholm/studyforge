@@ -21,6 +21,7 @@ import type {
   SourceVerifyResponse,
 } from './types.js';
 import { AI_BUDGETS } from './budgets.js';
+import { concatChunks, readBoundedStream } from './bounded-reader.js';
 import { scrapeReadableSourceUrl, verifySourceUrls } from './source-utils.js';
 
 interface IdempotencyEntry {
@@ -1017,37 +1018,14 @@ async function readRequestTextWithByteLimit(
     return '';
   }
 
-  const reader = request.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let totalBytes = 0;
-
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) {
-      break;
-    }
-
-    if (!value || value.byteLength === 0) {
-      continue;
-    }
-
-    if (totalBytes + value.byteLength > maxBytes) {
-      await reader.cancel().catch(() => undefined);
-      return json(413, { error: errorMessage });
-    }
-
-    chunks.push(value);
-    totalBytes += value.byteLength;
+  const result = await readBoundedStream(request.body.getReader(), { maxBytes });
+  if (result.overflowed) {
+    return json(413, { error: errorMessage });
   }
 
-  const bytes = new Uint8Array(totalBytes);
-  let offset = 0;
-  for (const chunk of chunks) {
-    bytes.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-
-  return new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+  return new TextDecoder('utf-8', { fatal: false }).decode(
+    concatChunks(result.chunks, result.totalBytes),
+  );
 }
 
 type SourceVerifyPayloadReadResult =

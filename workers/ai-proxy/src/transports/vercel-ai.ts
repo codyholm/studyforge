@@ -186,6 +186,7 @@ type ModelMessage = ReturnType<typeof buildMessages>[number];
 function appendToLastUserMessage(
   messages: ModelMessage[],
   content: string,
+  separator: string,
 ): ModelMessage[] {
   let lastUserIndex = -1;
   for (let index = messages.length - 1; index >= 0; index -= 1) {
@@ -209,7 +210,7 @@ function appendToLastUserMessage(
 
     return {
       ...message,
-      content: `${message.content}\n${content}`,
+      content: `${message.content}${separator}${content}`,
     };
   });
 }
@@ -349,37 +350,6 @@ async function searchSyntheticWithTimeout(
   }
 }
 
-function appendSyntheticSearchContextToLastUserMessage(
-  messages: ModelMessage[],
-  context: string,
-): ModelMessage[] {
-  let lastUserIndex = -1;
-  for (let index = messages.length - 1; index >= 0; index -= 1) {
-    if (messages[index].role === 'user') {
-      lastUserIndex = index;
-      break;
-    }
-  }
-
-  if (lastUserIndex === -1) {
-    return [
-      ...messages.map((message) => ({ ...message })),
-      { role: 'user', content: context },
-    ];
-  }
-
-  return messages.map((message, index) => {
-    if (index !== lastUserIndex) {
-      return { ...message };
-    }
-
-    return {
-      ...message,
-      content: `${message.content}\n\n${context}`,
-    };
-  });
-}
-
 async function augmentSyntheticSearch(
   request: TransportRequest,
   messages: ModelMessage[],
@@ -403,12 +373,13 @@ async function augmentSyntheticSearch(
     }
 
     return {
-      messages: appendSyntheticSearchContextToLastUserMessage(
+      messages: appendToLastUserMessage(
         messages,
         [
           'Synthetic search context',
           'Live search was unavailable. Suggest well-known authoritative public sources only; StudyForge will verify URLs before using them.',
         ].join('\n'),
+        '\n\n',
       ),
       search: {
         provider: 'synthetic',
@@ -421,9 +392,10 @@ async function augmentSyntheticSearch(
   }
 
   return {
-    messages: appendSyntheticSearchContextToLastUserMessage(
+    messages: appendToLastUserMessage(
       messages,
       formatSyntheticSearchContext(response),
+      '\n\n',
     ),
     sources: searchResultsToSources(response.results),
     search: response.metadata,
@@ -522,7 +494,7 @@ export class VercelAITransport implements Transport {
       // successful.
       const result = await generateText({
         model,
-        messages: appendToLastUserMessage(messages, SYNTHETIC_STRUCTURED_SIZE_BUDGET),
+        messages: appendToLastUserMessage(messages, SYNTHETIC_STRUCTURED_SIZE_BUDGET, '\n'),
         maxOutputTokens: request.maxTokens,
         temperature: request.temperature,
         maxRetries: AI_SDK_MAX_RETRIES,

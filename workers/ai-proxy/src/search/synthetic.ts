@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { readBoundedStream } from '../bounded-reader.js';
 import {
   WebSearchError,
   type WebSearchAdapter,
@@ -168,30 +169,20 @@ async function readStreamedResponseText(response: Response, apiKey: string): Pro
     });
   }
 
-  const chunks: Uint8Array[] = [];
-  let totalBytes = 0;
+  const result = await readBoundedStream(reader, {
+    maxBytes: SYNTHETIC_SEARCH_MAX_RESPONSE_BYTES,
+    guardCancel: false,
+  });
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) {
-      break;
-    }
-
-    if (value) {
-      totalBytes += value.byteLength;
-      if (totalBytes > SYNTHETIC_SEARCH_MAX_RESPONSE_BYTES) {
-        await reader.cancel();
-        throw new WebSearchError('Synthetic search response exceeded maximum size', {
-          provider: 'synthetic',
-          status: response.status,
-          responseBodySnippet: sanitizeResponseSnippet(decodeChunks(chunks), apiKey),
-        });
-      }
-      chunks.push(value);
-    }
+  if (result.overflowed) {
+    throw new WebSearchError('Synthetic search response exceeded maximum size', {
+      provider: 'synthetic',
+      status: response.status,
+      responseBodySnippet: sanitizeResponseSnippet(decodeChunks(result.chunks), apiKey),
+    });
   }
 
-  return decodeChunks(chunks);
+  return decodeChunks(result.chunks);
 }
 
 function decodeChunks(chunks: Uint8Array[]): string {

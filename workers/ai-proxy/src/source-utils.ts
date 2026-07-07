@@ -5,6 +5,7 @@ import {
   normalizeReadableWhitespace,
 } from '../../../lib/ai/source-readability.js';
 import { classifyUnsafeSourceUrl } from '../../../lib/ai/source-url-safety.js';
+import { concatChunks, readBoundedStream } from './bounded-reader.js';
 import type {
   SourceVerifyFailureReason,
   SourceVerifyRequest,
@@ -180,39 +181,16 @@ export async function readResponseTextWithLimit(
     };
   }
 
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let totalBytes = 0;
-
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) {
-      break;
-    }
-
-    if (!value) {
-      continue;
-    }
-
-    totalBytes += value.byteLength;
-    if (totalBytes > maxBytes) {
-      await reader.cancel().catch(() => undefined);
-      return { ok: false, reason: 'too-large', message: 'Fetched content too large' };
-    }
-
-    chunks.push(value);
-  }
-
-  const bytes = new Uint8Array(totalBytes);
-  let offset = 0;
-  for (const chunk of chunks) {
-    bytes.set(chunk, offset);
-    offset += chunk.byteLength;
+  const result = await readBoundedStream(response.body.getReader(), { maxBytes });
+  if (result.overflowed) {
+    return { ok: false, reason: 'too-large', message: 'Fetched content too large' };
   }
 
   return {
     ok: true,
-    text: new TextDecoder('utf-8', { fatal: false }).decode(bytes),
+    text: new TextDecoder('utf-8', { fatal: false }).decode(
+      concatChunks(result.chunks, result.totalBytes),
+    ),
   };
 }
 
