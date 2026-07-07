@@ -20,6 +20,14 @@ const DOH_ENDPOINT = 'https://cloudflare-dns.com/dns-query';
 const A_RECORD_TYPE = 1;
 const AAAA_RECORD_TYPE = 28;
 
+// DoH resolution runs before every source-fetch hop, so a slow or hostile
+// authoritative nameserver must not extend the per-hop source-fetch budget. 3s is
+// generous for a single DoH round trip. A timeout aborts the query, which
+// resolveHostIps treats as a sub-query failure under the documented
+// fail-open policy (a resolve failure never adds a new block or allow, it just
+// stops hanging).
+const DNS_RESOLVE_TIMEOUT_MS = 3_000;
+
 interface DohAnswer {
   name: string;
   type: number;
@@ -36,6 +44,7 @@ async function queryDoh(hostname: string, recordType: 'A' | 'AAAA'): Promise<str
   const url = `${DOH_ENDPOINT}?name=${encodeURIComponent(hostname)}&type=${recordType}`;
   const response = await fetch(url, {
     headers: { accept: 'application/dns-json' },
+    signal: AbortSignal.timeout(DNS_RESOLVE_TIMEOUT_MS),
   });
 
   if (!response.ok) {

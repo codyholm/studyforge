@@ -42,6 +42,12 @@ const MAX_FETCHED_RESPONSE_BYTES = 2 * 1024 * 1024;
 const MAX_SOURCE_VERIFY_SOURCES = 25;
 const MAX_SOURCE_VERIFY_BODY_BYTES = 64 * 1024;
 const MAX_SCRAPE_BODY_BYTES = 16 * 1024;
+// /v1/parse pre-parse body cap. The legitimate ceiling is MAX_BASE64_CHARS
+// (14M base64 chars, one ASCII byte each in the JSON body) plus the JSON envelope
+// ({"content":"...","mimeType":"..."}) and the mimeType string — roughly
+// 14,000,200 bytes worst case. 15 MiB leaves ~1.7 MB of headroom above that while
+// still rejecting a hostile multi-hundred-MB upload before it is buffered as JSON.
+const MAX_PARSE_BODY_BYTES = 15 * 1024 * 1024;
 const MAX_SOURCE_VERIFY_SOURCE_ID_CHARS = 128;
 const MAX_SOURCE_VERIFY_URL_CHARS = 2_048;
 const MAX_SOURCE_VERIFY_TITLE_CHARS = 500;
@@ -1190,6 +1196,19 @@ async function handleScrape(
       });
       return json(400, { error: scraped.message });
     }
+    if (scraped.reason === 'timeout') {
+      // A fetch/body-read timeout is a gateway-timeout upstream condition (504),
+      // distinct from the 502 used for generic 'unreachable' failures below.
+      logSourceScrapeUsage({
+        context,
+        status: 504,
+        durationMs: Date.now() - startedAt,
+        ok: false,
+        failureReason: scraped.reason,
+        upstreamStatus: scraped.status,
+      });
+      return json(504, { error: scraped.message });
+    }
     logSourceScrapeUsage({
       context,
       status: 502,
@@ -1220,9 +1239,22 @@ async function handleScrape(
 }
 
 async function handleParse(request: Request): Promise<Response> {
+  // Read the raw body under a byte cap BEFORE JSON.parse, mirroring
+  // /v1/scrape and /v1/source/verify, so an oversized upload is rejected with a 413
+  // without being buffered as parsed JSON. Auth/throttle tier is unchanged — this
+  // route stays generation-tier via enforceRequestAccess at its call site.
+  const bodyText = await readRequestTextWithByteLimit(
+    request,
+    MAX_PARSE_BODY_BYTES,
+    'Parse body too large',
+  );
+  if (bodyText instanceof Response) {
+    return bodyText;
+  }
+
   let body: unknown;
   try {
-    body = await request.json();
+    body = JSON.parse(bodyText);
   } catch {
     return json(400, { error: 'Body must be valid JSON' });
   }

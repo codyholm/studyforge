@@ -27,6 +27,36 @@ const ACCEPTED_CONTENT_TYPES = new Set([
   'application/xhtml+xml',
 ]);
 
+// Per-source upstream fetch budget, applied as one shared AbortSignal across
+// the entire redirect chain (see fetchWithManualRedirects) — NOT per hop — so a
+// multi-hop chain cannot multiply it (a 6-hop chain is still bounded to ~10s of fetch
+// time, not 6 x 10s). The WHATWG `fetch` signal aborts the WHOLE operation —
+// connection, headers, AND the response-body stream read the caller performs on the
+// returned response — so this one signal bounds a slow server AND a stalled body
+// stream (verified: a signal-wired ReadableStream errors its pending read on abort).
+// NOTE: unlike /v1/complete (whose transports apply AI_BUDGETS.requestTimeoutMs=600s),
+// verifySourceUrls/handleScrape have NO outer request wrap — this per-chain bound plus
+// the batch budget below are the ONLY app-level limits on these routes; Cloudflare
+// platform wall-time is the backstop.
+const SOURCE_FETCH_TIMEOUT_MS = 10_000;
+
+// Cumulative wall-clock budget for one /v1/source/verify batch (<=25 sources).
+// Each source's fetch time is bounded to ~SOURCE_FETCH_TIMEOUT_MS by the per-chain
+// signal; this caps the sequential SUM. The check runs BETWEEN sources (a start-gate,
+// not a hard per-source deadline: a source already in flight still runs to its own
+// per-chain bound, and DoH resolution per hop adds up to MAX_REDIRECT_HOPS x
+// DNS_RESOLVE_TIMEOUT_MS), so the batch worst case is roughly this budget plus one more
+// source's chain bound — well within Cloudflare wall-time. Uses Date.now() elapsed —
+// normal Worker runtime, not the workflow sandbox, so wall-clock reads are fine.
+const SOURCE_VERIFY_TOTAL_BUDGET_MS = 25_000;
+
+// AbortSignal.timeout rejects a fetch (or aborts a body-stream read) with a
+// TimeoutError; a manual abort surfaces as AbortError. Both mean "we hit our own
+// deadline", distinct from an upstream connection failure.
+function isFetchTimeoutError(error: unknown): boolean {
+  return error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError');
+}
+
 function failure(
   source: SourceVerifyRequest['sources'][number],
   reason: SourceVerifyFailureReason,
@@ -142,8 +172,19 @@ export async function fetchWithManualRedirects(rawUrl: string): Promise<
 > {
   let currentUrl = rawUrl;
   const resolve = createRequestHostResolver();
+  // One budget for the WHOLE redirect chain: every hop's fetch (and the final hop's
+  // body-stream read, which the caller performs on the returned response) shares this
+  // signal, so a multi-hop chain can't multiply the per-fetch budget. The elapsed
+  // check below also stops starting further hops (and their DoH lookups) once the
+  // budget is spent, bounding a DoH-heavy chain too.
+  const chainDeadline = Date.now() + SOURCE_FETCH_TIMEOUT_MS;
+  const chainSignal = AbortSignal.timeout(SOURCE_FETCH_TIMEOUT_MS);
 
   for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop += 1) {
+    if (Date.now() >= chainDeadline) {
+      return { ok: false, reason: 'timeout', message: 'Source fetch timed out.' };
+    }
+
     if (await classifyUnsafeSourceUrlResolved(currentUrl, { resolve })) {
       return { ok: false, reason: 'unsafe-url', message: 'URL is not safe to fetch.' };
     }
@@ -152,12 +193,16 @@ export async function fetchWithManualRedirects(rawUrl: string): Promise<
     try {
       response = await fetch(currentUrl, {
         redirect: 'manual',
+        signal: chainSignal,
         headers: {
           'User-Agent': SOURCE_VERIFIER_USER_AGENT,
           Accept: 'text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.1',
         },
       });
-    } catch {
+    } catch (error) {
+      if (isFetchTimeoutError(error)) {
+        return { ok: false, reason: 'timeout', message: 'Source fetch timed out.' };
+      }
       return { ok: false, reason: 'unreachable', message: 'Source could not be reached.' };
     }
 
@@ -248,7 +293,17 @@ export async function scrapeReadableSourceUrl(
     return { ok: false, reason: 'unsupported-content-type', message: 'Source content type is not supported.' };
   }
 
-  const body = await readResponseTextWithLimit(response, maxBytes);
+  let body: Awaited<ReturnType<typeof readResponseTextWithLimit>>;
+  try {
+    body = await readResponseTextWithLimit(response, maxBytes);
+  } catch (error) {
+    // A stalled body stream is aborted by the fetch's timeout signal (see
+    // SOURCE_FETCH_TIMEOUT_MS) — surface it as 'timeout', not a generic error.
+    if (isFetchTimeoutError(error)) {
+      return { ok: false, reason: 'timeout', message: 'Source fetch timed out.' };
+    }
+    throw error;
+  }
   if (!body.ok) {
     return body;
   }
@@ -299,7 +354,17 @@ async function verifyOneSourceUnsafe(source: SourceVerifyRequest['sources'][numb
     return failure(source, 'unsupported-content-type', 'Source content type is not supported.');
   }
 
-  const prefix = await readResponsePrefix(response, VERIFY_PREFIX_BYTES);
+  let prefix: string;
+  try {
+    prefix = await readResponsePrefix(response, VERIFY_PREFIX_BYTES);
+  } catch (error) {
+    // A stalled body stream is aborted by the fetch's timeout signal — surface it
+    // as 'timeout'. Other read errors re-throw to the 'unreachable' catch below.
+    if (isFetchTimeoutError(error)) {
+      return failure(source, 'timeout', 'Source fetch timed out.');
+    }
+    throw error;
+  }
   const isPlainText = baseContentType === 'text/plain';
   const readableText = isPlainText
     ? normalizeReadableWhitespace(prefix)
@@ -335,8 +400,17 @@ async function verifyOneSource(source: SourceVerifyRequest['sources'][number]): 
 
 export async function verifySourceUrls(request: SourceVerifyRequest): Promise<SourceVerifyResponse> {
   const results: SourceVerifyResult[] = [];
+  // Cumulative deadline for the whole batch. Order and the 25-source cap
+  // (enforced upstream) are preserved; once the budget is spent, remaining sources
+  // return a 'timeout' failure WITHOUT being fetched, yielding a partial result set
+  // instead of a total failure or a stack of sequential per-source timeouts.
+  const deadline = Date.now() + SOURCE_VERIFY_TOTAL_BUDGET_MS;
 
   for (const source of request.sources) {
+    if (Date.now() >= deadline) {
+      results.push(failure(source, 'timeout', 'Source verification budget exceeded before this source was checked.'));
+      continue;
+    }
     results.push(await verifyOneSource(source));
   }
 

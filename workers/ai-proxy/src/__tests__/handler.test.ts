@@ -1334,6 +1334,121 @@ describe('handleProxyRequest', () => {
       });
     });
 
+    // a source fetch that never completes must be bounded by a per-fetch
+    // timeout and categorized as its own `'timeout'` reason (not generic
+    // `'unreachable'`). AbortSignal.timeout is not drivable by fake timers, so we
+    // simulate the abort by rejecting fetch with the TimeoutError it produces and
+    // separately assert the fetch is wired with an AbortSignal.
+    it('categorizes a source fetch timeout as a timeout failure', async () => {
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockRejectedValue(
+        Object.assign(new Error('The operation timed out.'), { name: 'TimeoutError' }),
+      );
+
+      const res = await handleProxyRequest(
+        createSourceVerifyRequest(),
+        { ...defaultEnv, APP_SECRET: 'secret123' },
+      );
+      const body = await res.json() as { results: Array<Record<string, unknown>> };
+
+      expect(res.status).toBe(200);
+      expect(fetchSpy).toHaveBeenCalledWith(
+        'https://example.com/article',
+        expect.objectContaining({ signal: expect.any(AbortSignal) }),
+      );
+      expect(body.results[0]).toMatchObject({
+        sourceId: 'source-1',
+        ok: false,
+        failure: {
+          sourceId: 'source-1',
+          url: 'https://example.com/article',
+          reason: 'timeout',
+          message: 'Source fetch timed out.',
+          relatedVerifiedSourceIds: [],
+        },
+      });
+    });
+
+    // a stalled response body stream (headers arrive, body never yields)
+    // is aborted by the same fetch signal in production; the resulting abort must
+    // surface as `'timeout'`, distinct from a generic body-read error (which stays
+    // `'unreachable'`, pinned by the test above this block).
+    it('categorizes a stalled source response body stream as a timeout failure', async () => {
+      vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+        new Response(
+          new ReadableStream({
+            pull() {
+              throw Object.assign(new Error('The operation timed out.'), { name: 'TimeoutError' });
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'text/html' } },
+        ),
+      );
+
+      const res = await handleProxyRequest(
+        createSourceVerifyRequest(),
+        { ...defaultEnv, APP_SECRET: 'secret123' },
+      );
+      const body = await res.json() as { results: Array<Record<string, unknown>> };
+
+      expect(res.status).toBe(200);
+      expect(body.results[0]).toMatchObject({
+        sourceId: 'source-1',
+        ok: false,
+        failure: {
+          sourceId: 'source-1',
+          reason: 'timeout',
+          relatedVerifiedSourceIds: [],
+        },
+      });
+    });
+
+    // the whole batch has a cumulative wall-clock budget. Once it is
+    // exceeded, remaining sources return `'timeout'` WITHOUT being fetched, so a
+    // batch of slow sources yields a partial result set in order instead of
+    // stacking up to 25 sequential per-source timeouts.
+    it('returns partial timeout results once the overall verify budget is exceeded', async () => {
+      let mockNow = 1_000_000;
+      vi.spyOn(Date, 'now').mockImplementation(() => mockNow);
+      const readable = readableWords(90);
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
+        // Each processed source "spends" 30s, exceeding the 25s batch budget.
+        mockNow += 30_000;
+        return new Response(`<html><title>Good Source</title><body>${readable}</body></html>`, {
+          status: 200,
+          headers: { 'content-type': 'text/html' },
+        });
+      });
+
+      const res = await handleProxyRequest(
+        createSourceVerifyRequest({
+          body: {
+            sources: [
+              { sourceId: 's1', url: 'https://example.com/1', origin: 'research' },
+              { sourceId: 's2', url: 'https://example.com/2', origin: 'research' },
+              { sourceId: 's3', url: 'https://example.com/3', origin: 'research' },
+            ],
+          },
+        }),
+        { ...defaultEnv, APP_SECRET: 'secret123' },
+      );
+      const body = await res.json() as { results: Array<Record<string, unknown>> };
+
+      expect(res.status).toBe(200);
+      expect(body.results).toHaveLength(3);
+      expect(body.results[0]).toMatchObject({ sourceId: 's1', ok: true });
+      expect(body.results[1]).toMatchObject({
+        sourceId: 's2',
+        ok: false,
+        failure: { sourceId: 's2', reason: 'timeout', relatedVerifiedSourceIds: [] },
+      });
+      expect(body.results[2]).toMatchObject({
+        sourceId: 's3',
+        ok: false,
+        failure: { sourceId: 's3', reason: 'timeout', relatedVerifiedSourceIds: [] },
+      });
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+    });
+
     it('returns 429 when source verification utility throttling rejects the request', async () => {
       const fetchSpy = vi.spyOn(globalThis, 'fetch');
       const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
@@ -1516,6 +1631,29 @@ describe('handleProxyRequest', () => {
       warnSpy.mockRestore();
     });
 
+    // a scrape whose upstream fetch times out surfaces the `'timeout'`
+    // reason as a 504 (gateway timeout), distinct from the 502 used for generic
+    // `'unreachable'` failures.
+    it('returns 504 when a scrape source fetch times out', async () => {
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockRejectedValue(
+        Object.assign(new Error('The operation timed out.'), { name: 'TimeoutError' }),
+      );
+      const req = createRequest({
+        path: '/v1/scrape',
+        body: { url: 'https://example.com/slow' },
+      });
+
+      const res = await handleProxyRequest(req, defaultEnv);
+
+      expect(res.status).toBe(504);
+      await expect(res.json()).resolves.toMatchObject({ error: 'Source fetch timed out.' });
+      expect(fetchSpy).toHaveBeenCalledWith(
+        'https://example.com/slow',
+        expect.objectContaining({ signal: expect.any(AbortSignal) }),
+      );
+      expect(rateLimit.recordUsage).not.toHaveBeenCalled();
+    });
+
     it('uses utility throttling without recording generation usage for successful /v1/scrape requests', async () => {
       const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
       const readable = readableWords(90);
@@ -1655,6 +1793,30 @@ describe('handleProxyRequest', () => {
 
       expect(res.status).toBe(413);
       await expect(res.json()).resolves.toMatchObject({ error: 'Fetched content too large' });
+      expect(rateLimit.recordUsage).not.toHaveBeenCalled();
+    });
+
+    // /v1/parse now reads the raw body under a byte cap BEFORE JSON.parse,
+    // mirroring /v1/scrape and /v1/source/verify, so an oversized upload is
+    // rejected with a 413 without being buffered as parsed JSON. Auth tier is
+    // unchanged (still generation-tier via enforceRequestAccess).
+    it('caps /v1/parse request bodies before parsing JSON', async () => {
+      const req = new Request('http://localhost:8787/v1/parse', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Device-ID': 'test-device',
+          'X-Auth-Type': 'byok',
+          'X-BYOK-Key': 'test-api-key',
+          Authorization: 'Bearer secret123',
+        },
+        body: 'x'.repeat((15 * 1024 * 1024) + 1),
+      });
+
+      const res = await handleProxyRequest(req, { ...defaultEnv, APP_SECRET: 'secret123' });
+
+      expect(res.status).toBe(413);
+      await expect(res.json()).resolves.toMatchObject({ error: 'Parse body too large' });
       expect(rateLimit.recordUsage).not.toHaveBeenCalled();
     });
 

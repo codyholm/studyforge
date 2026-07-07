@@ -58,7 +58,10 @@ export type SourceVerifyFailureReason =
   | 'too-little-readable-text'
   | 'needs-browser-rendering'
   | 'too-large'
-  | 'unsafe-url';
+  | 'unsafe-url'
+  // Upstream fetch or response-body read exceeded its per-source timeout,
+  // or the source was skipped because the whole-batch verify budget was exhausted.
+  | 'timeout';
 
 export interface SourceVerifiedMetadata {
   status: 'verified';

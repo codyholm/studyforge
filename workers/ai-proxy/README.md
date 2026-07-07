@@ -120,6 +120,53 @@ active DNS-rebinding SSRF. Closing the rebinding gap would require IP-pinned fet
 the Workers platform does not currently support.
 
 
+The DoH resolution `fetch` itself is bounded by a 3s timeout so a slow or hostile
+authoritative nameserver cannot hold the per-hop source-fetch budget open. A DoH timeout is a
+sub-query failure that feeds the fail-open policy above — it never adds a new block or allow.
+Security note: because a DoH timeout fails open, the 3s bound also makes that bypass **cheap and
+deterministic** — an attacker who controls the authoritative nameserver can reliably force >3s to
+skip the private-IP precheck. This falls inside the already-accepted DNS-rebinding residual below
+(the precheck can't pin the resolved IP either way); it lowers the cost of reaching fail-open but
+opens no path the rebinding residual doesn't already cover.
+
+## Source utility request budgets and timeouts
+
+The utility routes bound both request size and upstream fetch time so a slow or oversized
+source can never hold a Worker invocation open to the platform timeout.
+
+**Pre-parse body caps** (rejected with `413` before the body is buffered as JSON):
+
+| Route | Cap | Constant |
+|---|---|---|
+| `/v1/source/verify` | 64 KiB | `MAX_SOURCE_VERIFY_BODY_BYTES` |
+| `/v1/scrape` | 16 KiB | `MAX_SCRAPE_BODY_BYTES` |
+| `/v1/parse` | 15 MiB | `MAX_PARSE_BODY_BYTES` (headroom over the 14M base64 char cap) |
+
+**Fetch/read budgets:**
+
+- Each upstream source fetch is bounded by a **10s** per-fetch timeout
+  (`SOURCE_FETCH_TIMEOUT_MS`, `AbortSignal.timeout`). The WHATWG `fetch` signal aborts the
+  whole operation — connection, headers, **and** the response-body stream read — so one signal
+  also bounds a stalled body stream; no separate body-read timer is needed.
+- A whole `/v1/source/verify` batch (≤25 sources) is bounded by a **25s** cumulative deadline
+  (`SOURCE_VERIFY_TOTAL_BUDGET_MS`). Once exceeded, remaining sources return a `timeout`
+  failure **without** being fetched — the batch yields a partial (in-order) result set instead
+  of stacking up sequential per-source timeouts.
+
+**Stable error categories** (roadmap: "body too large, fetch timeout, upstream unreadable"):
+
+| Condition | Surface |
+|---|---|
+| Request body too large | `413` (`{ error: '... body too large' }`) — pre-parse, before JSON is buffered |
+| Upstream fetch or body-read timed out | `timeout` failure reason; `/v1/scrape` maps it to `504`, `/v1/source/verify` reports it per-source |
+| Fetched content too large | `too-large` reason (`/v1/scrape` → `413`) |
+| Host unreachable / connection failed | `unreachable` reason (`/v1/scrape` → `502`) |
+| Unsafe / private-resolving URL | `unsafe-url` reason (`/v1/scrape` → `400`) |
+| Unsupported / unreadable content | `unsupported-content-type` / `too-little-readable-text` / `needs-browser-rendering` |
+
+`timeout` is the only error category this boundary adds; it is additive to the existing
+`SourceVerifyFailureReason` union (`src/types.ts`).
+
 ## Debugging completion failures (safe tail workflow)
 
 Every `/v1/complete` failure emits a structured `completion_error` log line and a
