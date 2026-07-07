@@ -133,3 +133,90 @@ export function classifyUnsafeSourceUrl(rawUrl: string): UnsafeSourceUrlClassifi
 export function isSafeSourceUrl(rawUrl: string): boolean {
   return classifyUnsafeSourceUrl(rawUrl) === null;
 }
+
+/**
+ * Resolves a hostname to its IP addresses (both IPv4 and IPv6, as strings).
+ * Returns an empty array when the host does not resolve. May throw on a
+ * transport failure — callers treat a throw as "fail open" (see below).
+ */
+export type SourceHostResolver = (hostname: string) => Promise<string[]>;
+
+function isIpLiteralHostname(hostname: string): boolean {
+  if (parseIpv4Address(hostname)) {
+    return true;
+  }
+  // IPv6 literals contain a colon (bracketed or not); a real DNS hostname never does.
+  return stripIpv6Brackets(hostname).includes(':');
+}
+
+function isResolvedAddressPrivate(address: string): boolean {
+  const trimmed = address.trim();
+  const ipv4 = parseIpv4Address(trimmed);
+  if (ipv4) {
+    return isPrivateIpv4(ipv4);
+  }
+  // isPrivateIpv6 also unwraps IPv4-mapped IPv6 back through the IPv4 checks.
+  return isPrivateIpv6(trimmed);
+}
+
+/**
+ * DNS-aware variant of {@link classifyUnsafeSourceUrl}. Runs every synchronous
+ * string/literal check first, then — only when a `resolve` function is injected
+ * and the host is a real hostname (not an IP literal) — resolves the hostname
+ * and rejects the URL if ANY resolved address is private/link-local. This closes
+ * the SSRF gap where a public-looking hostname or CNAME resolves to private
+ * infrastructure (e.g. `metadata.example.com` -> 169.254.169.254).
+ *
+ * Fail-open policy: the URL is rejected ONLY on positive detection of a private
+ * resolved address. A resolver that throws (DNS transport failure) or returns no
+ * addresses (NXDOMAIN) results in ALLOW — the synchronous checks already ran, DNS
+ * enforcement is best-effort, and an unresolvable host cannot be reached anyway.
+ *
+ * Mobile callers do not inject a resolver, so this behaves exactly like the
+ * synchronous `classifyUnsafeSourceUrl` for them (the worker is the SSRF boundary).
+ *
+ * Residual risk: platforms whose `fetch` cannot pin the pre-resolved IP (e.g.
+ * Cloudflare Workers) retain a time-of-check-to-time-of-use gap — an active DNS
+ * rebinding attacker can still race resolution against the real fetch. This check
+ * blocks the common static case, not active rebinding.
+ */
+export async function classifyUnsafeSourceUrlResolved(
+  rawUrl: string,
+  options?: { resolve?: SourceHostResolver },
+): Promise<UnsafeSourceUrlClassification | null> {
+  const stringResult = classifyUnsafeSourceUrl(rawUrl);
+  if (stringResult) {
+    return stringResult;
+  }
+
+  const resolve = options?.resolve;
+  if (!resolve) {
+    return null;
+  }
+
+  // classifyUnsafeSourceUrl already proved this parses as an http/https URL.
+  const hostname = new URL(rawUrl).hostname;
+  if (isIpLiteralHostname(hostname)) {
+    // Literal IPs are fully covered by the synchronous checks above; no DNS needed.
+    return null;
+  }
+
+  let addresses: string[];
+  try {
+    addresses = await resolve(hostname);
+  } catch {
+    // Fail open: synchronous checks passed and DNS resolution is best-effort.
+    return null;
+  }
+
+  for (const address of addresses) {
+    if (isResolvedAddressPrivate(address)) {
+      return {
+        reason: 'private-host',
+        message: 'URL resolves to a private or local network address.',
+      };
+    }
+  }
+
+  return null;
+}

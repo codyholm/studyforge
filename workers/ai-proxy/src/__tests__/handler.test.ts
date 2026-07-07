@@ -13,6 +13,7 @@ import { handleProxyRequest, stripByokKey } from '../handler.js';
 import { AI_BUDGETS } from '../budgets.js';
 import { ERROR_MESSAGE_MAX_CHARS, TRUNCATION_SUFFIX } from '../redaction.js';
 import * as rateLimit from '../rate-limit.js';
+import * as dnsResolve from '../dns-resolve.js';
 import type { ProxyCompletionRequest, ProxyEnv } from '../types.js';
 
 // Mock transports and rate limiting
@@ -218,6 +219,13 @@ vi.mock('../rate-limit.js', () => ({
   recordUsage: vi.fn(),
 }));
 
+// the DNS-over-HTTPS resolver is mocked so tests never make real DoH
+// requests and so existing globalThis.fetch call-count assertions stay stable.
+// Default resolves to no addresses (allow); individual tests override per call.
+vi.mock('../dns-resolve.js', () => ({
+  resolveHostIps: vi.fn(),
+}));
+
 vi.mock('../providers.js', () => {
   // Mirrors providers.ts's real KNOWN_PROVIDER_IDS. This file fully mocks
   // ../providers.js, so nothing pins this literal to the real export the way
@@ -377,6 +385,7 @@ describe('handleProxyRequest', () => {
     vi.mocked(rateLimit.checkRateLimit).mockResolvedValue({ allowed: true });
     vi.mocked(rateLimit.checkSourceVerificationRateLimit).mockResolvedValue({ allowed: true });
     vi.mocked(rateLimit.enterActiveRequest).mockReturnValue(true);
+    vi.mocked(dnsResolve.resolveHostIps).mockResolvedValue([]);
   });
 
   // -----------------------------------------------------------------------
@@ -882,6 +891,68 @@ describe('handleProxyRequest', () => {
           url: 'https://example.com/article',
           title: 'Provided title',
           origin: 'user',
+          reason: 'unsafe-url',
+          relatedVerifiedSourceIds: [],
+        },
+      });
+    });
+
+    it('rejects a source whose public hostname resolves to a private IP (DNS SSRF)', async () => {
+      vi.mocked(dnsResolve.resolveHostIps).mockResolvedValueOnce(['10.0.0.5']);
+      const fetchSpy = vi.spyOn(globalThis, 'fetch');
+
+      const res = await handleProxyRequest(
+        createSourceVerifyRequest({
+          body: {
+            sources: [{
+              sourceId: 'dns-source',
+              url: 'https://sneaky.example.com/page',
+              origin: 'user',
+            }],
+          },
+        }),
+        { ...defaultEnv, APP_SECRET: 'secret123' },
+      );
+      const body = await res.json() as { results: Array<Record<string, unknown>> };
+
+      expect(res.status).toBe(200);
+      expect(dnsResolve.resolveHostIps).toHaveBeenCalledWith('sneaky.example.com');
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(body.results[0]).toMatchObject({
+        sourceId: 'dns-source',
+        ok: false,
+        failure: {
+          sourceId: 'dns-source',
+          url: 'https://sneaky.example.com/page',
+          origin: 'user',
+          reason: 'unsafe-url',
+          relatedVerifiedSourceIds: [],
+        },
+      });
+    });
+
+    it('rejects a redirect target whose public hostname resolves to a private IP (DNS SSRF)', async () => {
+      vi.mocked(dnsResolve.resolveHostIps).mockImplementation(async (hostname: string) =>
+        hostname === 'internal.example.com' ? ['169.254.169.254'] : []);
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+        new Response(null, {
+          status: 302,
+          headers: { Location: 'https://internal.example.com/admin' },
+        }),
+      );
+
+      const res = await handleProxyRequest(
+        createSourceVerifyRequest(),
+        { ...defaultEnv, APP_SECRET: 'secret123' },
+      );
+      const body = await res.json() as { results: Array<Record<string, unknown>> };
+
+      expect(res.status).toBe(200);
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(body.results[0]).toMatchObject({
+        sourceId: 'source-1',
+        ok: false,
+        failure: {
           reason: 'unsafe-url',
           relatedVerifiedSourceIds: [],
         },
@@ -1544,6 +1615,25 @@ describe('handleProxyRequest', () => {
         'https://example.com/redirect',
         expect.objectContaining({ redirect: 'manual' }),
       );
+      expect(rateLimit.recordUsage).not.toHaveBeenCalled();
+    });
+
+    it('rejects a scrape whose public hostname resolves to a private IP (DNS SSRF)', async () => {
+      vi.mocked(dnsResolve.resolveHostIps).mockResolvedValueOnce(['169.254.169.254']);
+      const fetchSpy = vi.spyOn(globalThis, 'fetch');
+      const req = createRequest({
+        path: '/v1/scrape',
+        body: { url: 'https://metadata.example.com/latest/meta-data' },
+      });
+
+      const res = await handleProxyRequest(req, defaultEnv);
+
+      expect(res.status).toBe(400);
+      await expect(res.json()).resolves.toMatchObject({
+        error: 'URL is not safe to fetch.',
+      });
+      expect(dnsResolve.resolveHostIps).toHaveBeenCalledWith('metadata.example.com');
+      expect(fetchSpy).not.toHaveBeenCalled();
       expect(rateLimit.recordUsage).not.toHaveBeenCalled();
     });
 

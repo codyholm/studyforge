@@ -4,7 +4,12 @@ import {
   extractTitle,
   normalizeReadableWhitespace,
 } from '../../../lib/ai/source-readability.js';
-import { classifyUnsafeSourceUrl } from '../../../lib/ai/source-url-safety.js';
+import {
+  classifyUnsafeSourceUrl,
+  classifyUnsafeSourceUrlResolved,
+  type SourceHostResolver,
+} from '../../../lib/ai/source-url-safety.js';
+import { resolveHostIps } from './dns-resolve.js';
 import { concatChunks, readBoundedStream } from './bounded-reader.js';
 import type {
   SourceVerifyFailureReason,
@@ -115,14 +120,31 @@ async function readResponsePrefix(response: Response, maxBytes: number): Promise
   return new TextDecoder('utf-8', { fatal: false }).decode(bytes);
 }
 
+// Memoizes DoH resolution per hostname for the lifetime of a single fetch chain
+// so following redirects across the same host does not re-resolve it. Caching the
+// in-flight promise also collapses concurrent lookups for the same host.
+function createRequestHostResolver(): SourceHostResolver {
+  const cache = new Map<string, Promise<string[]>>();
+  return (hostname: string) => {
+    const cached = cache.get(hostname);
+    if (cached) {
+      return cached;
+    }
+    const pending = resolveHostIps(hostname);
+    cache.set(hostname, pending);
+    return pending;
+  };
+}
+
 export async function fetchWithManualRedirects(rawUrl: string): Promise<
   | { ok: true; response: Response; finalUrl: string }
   | { ok: false; reason: SourceVerifyFailureReason; message: string }
 > {
   let currentUrl = rawUrl;
+  const resolve = createRequestHostResolver();
 
   for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop += 1) {
-    if (classifyUnsafeSourceUrl(currentUrl)) {
+    if (await classifyUnsafeSourceUrlResolved(currentUrl, { resolve })) {
       return { ok: false, reason: 'unsafe-url', message: 'URL is not safe to fetch.' };
     }
 
@@ -144,7 +166,7 @@ export async function fetchWithManualRedirects(rawUrl: string): Promise<
       return { ok: true, response, finalUrl: currentUrl };
     }
 
-    if (classifyUnsafeSourceUrl(location)) {
+    if (await classifyUnsafeSourceUrlResolved(location, { resolve })) {
       return { ok: false, reason: 'unsafe-url', message: 'Redirect target is not safe to fetch.' };
     }
 

@@ -84,6 +84,42 @@ byte-identical handling. `/v1/parse` shares the completion auth path
 stale client's key would land unused in the request context, since the parse
 handler never reads it.
 
+## Source URL safety (SSRF hardening)
+
+The utility routes that fetch user-supplied URLs (`/v1/scrape`, `/v1/source/verify`)
+enforce SSRF (Server-Side Request Forgery) protection before every fetch and on every
+redirect hop. Two layers run:
+
+1. **String/literal checks** (`lib/ai/source-url-safety.ts`, `classifyUnsafeSourceUrl`,
+   shared with the mobile app) reject non-`http(s)` protocols, embedded credentials,
+   local/`.internal`/`.lan`/`.local` hostnames, and literal private/loopback/link-local
+   IPv4 and IPv6 addresses (including obfuscated numeric and IPv4-mapped IPv6 forms).
+2. **DNS resolution check**: a public-looking hostname or CNAME can still resolve
+   to private/link-local infrastructure (e.g. `metadata.example.com` → `169.254.169.254`),
+   which the string checks cannot see. Before fetching a real hostname, the Worker resolves
+   it via Cloudflare DNS-over-HTTPS (`src/dns-resolve.ts`, `resolveHostIps`) and rejects the
+   URL if **any** resolved A/AAAA address is private/link-local (reusing the same
+   `isPrivateIpv4`/`isPrivateIpv6` predicates). Resolution is memoized per fetch chain so
+   redirects across the same host resolve once. DNS rejections surface as the existing
+   `unsafe-url` failure reason — no new error category was added.
+
+**Fail-open policy.** A URL is rejected **only on positive detection** of a private resolved
+address. If DoH resolution throws (transport failure) or returns no addresses (NXDOMAIN), the
+fetch is allowed to proceed: the synchronous checks already passed, DNS enforcement is
+best-effort, and an unresolvable host cannot be reached anyway. This keeps a transient DoH
+outage from breaking all source fetching.
+
+**Residual risk — DNS rebinding (TOCTOU).** Cloudflare Workers' `fetch` does not expose the
+IP it resolved and offers no way to pin a request to a pre-validated IP. The DoH precheck and
+the real fetch therefore resolve the hostname independently, leaving a time-of-check-to-time-
+of-use gap: an active attacker who controls an authoritative nameserver with a very low TTL
+can return a public IP to the DoH query and a private IP to the fetch (or alternate between
+them). This precheck **blocks the common static case** (a hostname/CNAME that simply points at
+private space, plus internal-DNS leakage and naive attacker setups); it does **not** eliminate
+active DNS-rebinding SSRF. Closing the rebinding gap would require IP-pinned fetching, which
+the Workers platform does not currently support.
+
+
 ## Debugging completion failures (safe tail workflow)
 
 Every `/v1/complete` failure emits a structured `completion_error` log line and a
