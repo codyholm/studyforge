@@ -788,6 +788,16 @@ function getRequestContext(request: Request): RequestContext | Response {
   };
 }
 
+// Returns a copy of the context with the BYOK key removed. Used by utility and
+// diagnostic auth paths, which never consume a provider key — only the
+// completion path (via resolveProviderRoute) legitimately reads byokKey. This
+// makes the "utility routes ignore X-BYOK-Key" guarantee explicit and testable
+// independent of whether the client still sends the header.
+// Exported solely so the regression suite can pin its behavior directly.
+export function stripByokKey(context: RequestContext): RequestContext {
+  return { ...context, byokKey: null };
+}
+
 function getCfHttpProtocol(request: Request): string | undefined {
   const cf = (request as Request & { cf?: { httpProtocol?: unknown } }).cf;
   return typeof cf?.httpProtocol === 'string' ? cf.httpProtocol : undefined;
@@ -814,7 +824,15 @@ async function authenticateDiagnosticRequest(request: Request, env: ProxyEnv): P
     return authError;
   }
 
-  return getRequestContext(request);
+  const context = getRequestContext(request);
+  if (context instanceof Response) {
+    return context;
+  }
+
+  // Diagnostics are a utility path — never surface a client-sent BYOK key into
+  // the request context. Nothing downstream consumes
+  // it, so this is byte-compatible with clients that still send the header.
+  return stripByokKey(context);
 }
 
 async function readDiagnosticEchoBody(request: Request): Promise<string | Response> {
@@ -919,14 +937,19 @@ async function authenticateUtilityRequest(request: Request, env: ProxyEnv): Prom
     return context;
   }
 
+  // Utility routes (scrape, source-verify) only need the auth tier for
+  // throttling — never the BYOK key. Strip it defensively so a stale client
+  // that still sends X-BYOK-Key gets byte-identical handling.
+  const utilityContext = stripByokKey(context);
+
   if (await isAdminBypassRequest(request, env)) {
     return {
-      ...context,
+      ...utilityContext,
       adminBypass: true,
     };
   }
 
-  return context;
+  return utilityContext;
 }
 
 async function throttleSourceUtilityRequest(context: RequestContext, env: ProxyEnv): Promise<Response | null> {

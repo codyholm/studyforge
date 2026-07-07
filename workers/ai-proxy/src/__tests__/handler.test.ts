@@ -9,7 +9,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { Buffer } from 'node:buffer';
 import { strToU8, zipSync } from 'fflate';
-import { handleProxyRequest } from '../handler.js';
+import { handleProxyRequest, stripByokKey } from '../handler.js';
 import { AI_BUDGETS } from '../budgets.js';
 import * as rateLimit from '../rate-limit.js';
 import type { ProxyCompletionRequest, ProxyEnv } from '../types.js';
@@ -1914,6 +1914,112 @@ describe('handleProxyRequest', () => {
 
       const body = await res.json() as Record<string, unknown>;
       expect(body.content).toBe('fetch response');
+    });
+  });
+
+  // -----------------------------------------------------------------------
+  // BYOK least privilege on utility routes
+  // -----------------------------------------------------------------------
+  describe('BYOK header least privilege on utility routes', () => {
+    function createScrapeRequest(extraHeaders: Record<string, string> = {}): Request {
+      return new Request('http://localhost:8787/v1/scrape', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Device-ID': 'test-device',
+          'X-Auth-Type': 'byok',
+          ...extraHeaders,
+        },
+        body: JSON.stringify({ url: 'https://example.com' }),
+      });
+    }
+
+    function createKeylessSourceVerifyRequest(): Request {
+      // Byte-for-byte twin of createSourceVerifyRequest() minus the X-BYOK-Key.
+      return new Request('http://localhost:8787/v1/source/verify', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer secret123',
+          'X-Device-ID': 'test-device',
+          'X-Auth-Type': 'byok',
+        },
+        body: JSON.stringify({
+          sources: [{
+            sourceId: 'source-1',
+            url: 'https://example.com/article',
+            title: 'Provided title',
+            origin: 'user',
+          }],
+        }),
+      });
+    }
+
+    it('strips the BYOK key from a request context (unit)', () => {
+      const stripped = stripByokKey({
+        deviceId: 'test-device',
+        authType: 'byok',
+        clientIp: '203.0.113.7',
+        byokKey: 'sk-should-be-removed',
+        requestId: 'req-1',
+      });
+
+      expect(stripped.byokKey).toBeNull();
+      // Every other field is preserved untouched.
+      expect(stripped).toEqual({
+        deviceId: 'test-device',
+        authType: 'byok',
+        clientIp: '203.0.113.7',
+        byokKey: null,
+        requestId: 'req-1',
+      });
+    });
+
+    it('handles /v1/scrape identically whether or not the client smuggles an X-BYOK-Key', async () => {
+      const html = `<html><title>Example &amp; Title</title><body>Hello <b>world</b> ${readableWords(90)}</body></html>`;
+      // Fresh Response per call — a Response body can only be read once, and this
+      // test issues two requests against the same mock.
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+        new Response(html, { status: 200, headers: { 'content-type': 'text/html' } }),
+      );
+
+      const withKey = await handleProxyRequest(
+        createScrapeRequest({ 'X-BYOK-Key': 'sk-should-be-ignored' }),
+        defaultEnv,
+      );
+      const withKeyBody = await withKey.json();
+
+      const withoutKey = await handleProxyRequest(createScrapeRequest(), defaultEnv);
+      const withoutKeyBody = await withoutKey.json();
+
+      expect(withKey.status).toBe(200);
+      expect(withKey.status).toBe(withoutKey.status);
+      expect(withKeyBody).toEqual(withoutKeyBody);
+    });
+
+    it('handles /v1/source/verify identically whether or not the client smuggles an X-BYOK-Key', async () => {
+      const readable = readableWords(90);
+      // Fresh Response per call — two requests share this mock and a Response
+      // body can only be read once.
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+        new Response(
+          `<html><head><title>Readable &amp; Public</title></head><body><main>${readable}</main></body></html>`,
+          { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' } },
+        ),
+      );
+
+      const env = { ...defaultEnv, APP_SECRET: 'secret123' };
+
+      // createSourceVerifyRequest() carries X-BYOK-Key via createRequest defaults.
+      const withKey = await handleProxyRequest(createSourceVerifyRequest(), env);
+      const withKeyBody = await withKey.json();
+
+      const withoutKey = await handleProxyRequest(createKeylessSourceVerifyRequest(), env);
+      const withoutKeyBody = await withoutKey.json();
+
+      expect(withKey.status).toBe(200);
+      expect(withKey.status).toBe(withoutKey.status);
+      expect(withKeyBody).toEqual(withoutKeyBody);
     });
   });
 
