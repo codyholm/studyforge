@@ -23,6 +23,8 @@ import type {
 import { AI_BUDGETS } from './budgets.js';
 import { concatChunks, readBoundedStream } from './bounded-reader.js';
 import { scrapeReadableSourceUrl, verifySourceUrls } from './source-utils.js';
+import { HEADER_VALUE_MAX_CHARS, boundErrorMessage, sanitizeJsonSnippet } from './redaction.js';
+import { classifyCompletionFailure, type FailureKind } from './completion-failure.js';
 
 interface IdempotencyEntry {
   hash: string;
@@ -462,6 +464,7 @@ function logSourceScrapeRejection(options: {
 }
 
 interface CompletionErrorSummary {
+  failureKind: FailureKind;
   errorName: string;
   errorMessage: string;
   statusCode?: number;
@@ -472,6 +475,12 @@ interface CompletionErrorSummary {
   upstreamUrlPath?: string;
   upstreamResponseHeaders?: Record<string, string>;
   responseBodySnippet?: string;
+  /** RetryError only: number of nested per-attempt errors (count, never content). */
+  retryAttempts?: number;
+  /** RetryError only: one-level, fully-redacted summary of `.lastError`. */
+  lastError?: CompletionErrorSummary;
+  /** NoObjectGeneratedError only: length of the raw failed model output, never its content. */
+  textChars?: number;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -498,11 +507,6 @@ function booleanField(source: Record<string, unknown> | undefined, key: string):
   return typeof value === 'boolean' ? value : undefined;
 }
 
-function snippet(value: string | undefined): string | undefined {
-  if (!value) return undefined;
-  return value.length > 1_000 ? `${value.slice(0, 1_000)}...` : value;
-}
-
 function boundedHeaderValue(value: unknown): string | undefined {
   if (typeof value !== 'string' && typeof value !== 'number' && typeof value !== 'boolean') {
     return undefined;
@@ -510,7 +514,9 @@ function boundedHeaderValue(value: unknown): string | undefined {
 
   const text = String(value).trim();
   if (!text) return undefined;
-  return text.length > 500 ? `${text.slice(0, 500)}...` : text;
+  return text.length > HEADER_VALUE_MAX_CHARS
+    ? `${text.slice(0, HEADER_VALUE_MAX_CHARS)}...`
+    : text;
 }
 
 const SAFE_UPSTREAM_ERROR_HEADER_KEYS = new Set([
@@ -570,79 +576,40 @@ function safeUpstreamUrlParts(rawUrl: string | undefined): {
   }
 }
 
-const SAFE_ERROR_BODY_KEYS = new Set([
-  'code',
-  'detail',
-  'details',
-  'error',
-  'errors',
-  'message',
-  'name',
-  'reason',
-  'status',
-  'statusCode',
-  'status_code',
-  'type',
-]);
-const REDACTED_ERROR_BODY_VALUE = '[redacted]';
-
-function redactErrorBodyValue(value: unknown, depth = 0): unknown {
-  if (value === null || typeof value === 'number' || typeof value === 'boolean') {
-    return value;
-  }
-
-  if (typeof value === 'string') {
-    return REDACTED_ERROR_BODY_VALUE;
-  }
-
-  if (Array.isArray(value)) {
-    return value.length > 0 ? [REDACTED_ERROR_BODY_VALUE] : [];
-  }
-
-  if (typeof value === 'object') {
-    if (depth >= 2) {
-      return REDACTED_ERROR_BODY_VALUE;
-    }
-
-    const redactedObject: Record<string, unknown> = {};
-    for (const [key, nestedValue] of Object.entries(value).slice(0, 20)) {
-      if (SAFE_ERROR_BODY_KEYS.has(key)) {
-        redactedObject[key] = redactErrorBodyValue(nestedValue, depth + 1);
-      }
-    }
-    return redactedObject;
-  }
-
-  return REDACTED_ERROR_BODY_VALUE;
-}
-
-function sanitizeErrorBodySnippet(value: string | undefined): string | undefined {
+function sanitizeResponseBodySnippet(value: string | undefined): string | undefined {
   if (!value) return undefined;
-
-  try {
-    return JSON.stringify(redactErrorBodyValue(JSON.parse(value)));
-  } catch {
-    return REDACTED_ERROR_BODY_VALUE;
-  }
+  return sanitizeJsonSnippet(value);
 }
 
 function summarizeCompletionError(error: unknown): CompletionErrorSummary {
+  return buildCompletionErrorSummary(error, true);
+}
+
+/**
+ * Build a structurally-safe summary of a completion failure. `errorMessage` is
+ * ALWAYS bounded via `boundErrorMessage`, so no unbounded provider text can reach
+ * logs or client payloads regardless of what the error carries. `allowDrillDown`
+ * gates the one-level RetryError `.lastError` recursion so the summary is bounded.
+ */
+function buildCompletionErrorSummary(error: unknown, allowDrillDown: boolean): CompletionErrorSummary {
   const record = isRecord(error) ? error : undefined;
   const data = isRecord(record?.data) ? record.data : undefined;
   const cause = isRecord(record?.cause) ? record.cause : undefined;
+  const failureKind = classifyCompletionFailure(error);
   const errorName = error instanceof Error
     ? error.name
     : stringField(record, 'name') ?? 'UnknownError';
-  const errorMessage = error instanceof Error
+  const rawErrorMessage = error instanceof Error
     ? error.message
     : stringField(record, 'message') ?? String(error);
   const upstreamUrl = stringField(record, 'url')
     ?? stringField(data, 'url')
     ?? stringField(cause, 'url');
 
-  return {
+  const summary: CompletionErrorSummary = {
+    failureKind,
     errorName,
-    errorMessage,
+    errorMessage: boundErrorMessage(rawErrorMessage),
     statusCode:
       numberField(record, 'statusCode')
       ?? numberField(record, 'status')
@@ -655,17 +622,34 @@ function summarizeCompletionError(error: unknown): CompletionErrorSummary {
     isRetryable: booleanField(record, 'isRetryable') ?? booleanField(cause, 'isRetryable'),
     ...safeUpstreamUrlParts(upstreamUrl),
     upstreamResponseHeaders: safeUpstreamResponseHeaders(record, data, cause),
-    responseBodySnippet: snippet(
-      sanitizeErrorBodySnippet(
-        stringField(record, 'responseBodySnippet')
-        ?? stringField(data, 'responseBodySnippet')
-        ?? stringField(cause, 'responseBodySnippet')
-        ?? stringField(record, 'responseBody')
-        ?? stringField(data, 'responseBody')
-        ?? stringField(cause, 'responseBody'),
-      ),
+    responseBodySnippet: sanitizeResponseBodySnippet(
+      stringField(record, 'responseBodySnippet')
+      ?? stringField(data, 'responseBodySnippet')
+      ?? stringField(cause, 'responseBodySnippet')
+      ?? stringField(record, 'responseBody')
+      ?? stringField(data, 'responseBody')
+      ?? stringField(cause, 'responseBody'),
     ),
   };
+
+  // NoObjectGeneratedError.text is raw model output derived from source material:
+  // record its LENGTH only, never any content (not even redacted content).
+  if (failureKind === 'sdk-no-object-generated' && typeof record?.text === 'string') {
+    summary.textChars = record.text.length;
+  }
+
+  // RetryError: surface the actionable nested detail without becoming opaque or
+  // unbounded — a count of attempts plus a one-level, fully-redacted lastError.
+  if (failureKind === 'sdk-retry-error') {
+    if (Array.isArray(record?.errors)) {
+      summary.retryAttempts = record.errors.length;
+    }
+    if (allowDrillDown && record?.lastError !== undefined) {
+      summary.lastError = buildCompletionErrorSummary(record.lastError, false);
+    }
+  }
+
+  return summary;
 }
 
 function clientErrorDetails(summary: CompletionErrorSummary): string {
@@ -686,14 +670,26 @@ function rawClientErrorMessage(summary: CompletionErrorSummary): string {
   return summary.errorName;
 }
 
-function completionErrorPayload(summary: CompletionErrorSummary, adminBypass: boolean) {
+function completionErrorPayload(
+  summary: CompletionErrorSummary,
+  adminBypass: boolean,
+  requestId: string | undefined,
+) {
+  // Additive fields only: old mobile clients read `error` (and admin `details`)
+  // and ignore the extra keys, so no client change is required.
   if (!adminBypass) {
-    return { error: 'Proxy request failed' };
+    return {
+      error: 'Proxy request failed',
+      requestId,
+      failureKind: summary.failureKind,
+    };
   }
 
   return {
     error: rawClientErrorMessage(summary),
     details: clientErrorDetails(summary),
+    requestId,
+    failureKind: summary.failureKind,
   };
 }
 
@@ -1633,7 +1629,7 @@ export async function handleProxyRequest(request: Request, env: ProxyEnv): Promi
       durationMs: Date.now() - completionStartedAt,
       ...summary,
     });
-    return json(500, completionErrorPayload(summary, Boolean(context.adminBypass)));
+    return json(500, completionErrorPayload(summary, Boolean(context.adminBypass), requestId));
   } finally {
     if (!streamingResponse) {
       leaveActiveRequestIfNeeded();

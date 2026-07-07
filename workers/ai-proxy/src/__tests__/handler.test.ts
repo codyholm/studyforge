@@ -11,6 +11,7 @@ import { Buffer } from 'node:buffer';
 import { strToU8, zipSync } from 'fflate';
 import { handleProxyRequest, stripByokKey } from '../handler.js';
 import { AI_BUDGETS } from '../budgets.js';
+import { ERROR_MESSAGE_MAX_CHARS, TRUNCATION_SUFFIX } from '../redaction.js';
 import * as rateLimit from '../rate-limit.js';
 import type { ProxyCompletionRequest, ProxyEnv } from '../types.js';
 
@@ -91,6 +92,52 @@ vi.mock('../transports/vercel-ai.js', () => ({
             sourceTitle: 'Private source title',
             sourceText: 'Private source text',
           }),
+        });
+        throw error;
+      }
+
+      if (request.modelId === 'throw-hostile-upstream') {
+        // Simulates an error whose message embeds a long fake-secret-bearing
+        // upstream body (the before the error-handling hardening FetchTransport leak vector). The secret
+        // sits far beyond the 300-char message bound and inside a redacted body.
+        const secret = 'sk-live-HOSTILE-SECRET-doNotLog-9f8e7d6c5b4a';
+        const longFiller = 'x'.repeat(600);
+        const error = new Error(`Upstream provider error: ${longFiller} ${secret}`);
+        error.name = 'AI_APICallError';
+        Object.assign(error, {
+          statusCode: 500,
+          responseBody: JSON.stringify({
+            error: 'boom',
+            apiKey: secret,
+            prompt: 'the full user prompt and private source material',
+          }),
+        });
+        throw error;
+      }
+
+      if (request.modelId === 'throw-retry-error') {
+        const lastError = new Error('final attempt failed');
+        lastError.name = 'AI_APICallError';
+        Object.assign(lastError, {
+          statusCode: 529,
+          code: 'overloaded_error',
+          responseBody: JSON.stringify({ error: 'overloaded', prompt: 'nested secret prompt' }),
+        });
+        const error = new Error('Failed after 3 attempts');
+        error.name = 'AI_RetryError';
+        Object.assign(error, {
+          reason: 'maxRetriesExceeded',
+          errors: [lastError, lastError, lastError],
+          lastError,
+        });
+        throw error;
+      }
+
+      if (request.modelId === 'throw-no-object') {
+        const error = new Error('No object generated: response did not match schema');
+        error.name = 'AI_NoObjectGeneratedError';
+        Object.assign(error, {
+          text: 'PRIVATE MODEL OUTPUT DERIVED FROM SOURCE MATERIAL '.repeat(10),
         });
         throw error;
       }
@@ -1791,9 +1838,10 @@ describe('handleProxyRequest', () => {
       expect(res.status).toBe(500);
 
       const body = await res.json() as Record<string, unknown>;
-      expect(body).toEqual({
-        error: 'Proxy request failed',
-      });
+      // Masking string is unchanged; requestId/failureKind are additive only.
+      expect(body.error).toBe('Proxy request failed');
+      expect(body.failureKind).toBe('sdk-api-call-error');
+      expect(body.details).toBeUndefined();
 
       const errorCall = errorSpy.mock.calls.find(([payload]) =>
         typeof payload === 'object'
@@ -1812,6 +1860,7 @@ describe('handleProxyRequest', () => {
         structured: true,
         stream: false,
         maxTokens: 1000,
+        failureKind: 'sdk-api-call-error',
         errorName: 'AI_APICallError',
         errorMessage: 'upstream timed out',
         statusCode: 504,
@@ -1879,10 +1928,34 @@ describe('handleProxyRequest', () => {
       errorSpy.mockRestore();
     });
 
-    it('returns the raw provider error message for admin-bypassed structured failures', async () => {
+    it('includes requestId and failureKind in the masked failure payload', async () => {
       const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
       const req = createRequest({
-        headers: { 'X-Admin-Bypass': 'debug-secret' },
+        headers: { 'X-Request-ID': 'req-masked-123' },
+        body: {
+          providerId: 'anthropic',
+          modelId: 'throw-structured',
+          request: { messages: [{ role: 'user', content: 'Generate secret prompt' }], maxTokens: 1000 },
+          structured: true,
+        },
+      });
+
+      const res = await handleProxyRequest(req, defaultEnv);
+      expect(res.status).toBe(500);
+
+      const body = await res.json() as Record<string, unknown>;
+      expect(body).toEqual({
+        error: 'Proxy request failed',
+        requestId: 'req-masked-123',
+        failureKind: 'sdk-api-call-error',
+      });
+      errorSpy.mockRestore();
+    });
+
+    it('returns bounded provider details plus requestId/failureKind for admin-bypassed structured failures', async () => {
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const req = createRequest({
+        headers: { 'X-Admin-Bypass': 'debug-secret', 'X-Request-ID': 'req-admin-benign' },
         body: {
           providerId: 'anthropic',
           modelId: 'throw-structured',
@@ -1895,12 +1968,126 @@ describe('handleProxyRequest', () => {
       expect(res.status).toBe(500);
 
       const body = await res.json() as Record<string, unknown>;
+      // For a benign short provider message the error/details values are UNCHANGED
+      // (mobile adapters.test.ts mirrors this exact shape); requestId + failureKind
+      // are additive only, so old mobile clients parse the response unchanged.
       expect(body).toEqual({
         error: 'upstream timed out',
         details: 'AI_APICallError | status 504 | code gateway_timeout | upstream timed out',
+        requestId: 'req-admin-benign',
+        failureKind: 'sdk-api-call-error',
       });
       expect(rateLimit.checkRateLimit).not.toHaveBeenCalled();
       expect(rateLimit.recordUsage).not.toHaveBeenCalled();
+      errorSpy.mockRestore();
+    });
+
+    it('bounds and redacts a hostile provider error on the admin-bypass path and in logs', async () => {
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const secret = 'sk-live-HOSTILE-SECRET-doNotLog-9f8e7d6c5b4a';
+      const req = createRequest({
+        headers: { 'X-Admin-Bypass': 'debug-secret', 'X-Request-ID': 'req-admin-hostile' },
+        body: {
+          providerId: 'anthropic',
+          modelId: 'throw-hostile-upstream',
+          request: { messages: [{ role: 'user', content: 'x' }], maxTokens: 1000 },
+          structured: true,
+        },
+      });
+
+      const res = await handleProxyRequest(req, { ...defaultEnv, ADMIN_SECRET: 'debug-secret' });
+      expect(res.status).toBe(500);
+
+      const body = await res.json() as Record<string, unknown>;
+      // Shape preserved (error + details keys), values bounded/redacted, fields additive.
+      expect(typeof body.error).toBe('string');
+      expect(typeof body.details).toBe('string');
+      expect(body.failureKind).toBe('sdk-api-call-error');
+      expect(body.requestId).toBe('req-admin-hostile');
+      // The fake secret appears NOWHERE in the response body.
+      expect(JSON.stringify(body)).not.toContain(secret);
+      // The client `error` message is bounded (length-capped with the truncation suffix).
+      expect((body.error as string).length).toBeLessThanOrEqual(
+        ERROR_MESSAGE_MAX_CHARS + TRUNCATION_SUFFIX.length,
+      );
+
+      // The fake secret appears NOWHERE in the structured log line either.
+      const errorCall = errorSpy.mock.calls.find(([payload]) =>
+        typeof payload === 'object'
+        && payload !== null
+        && (payload as Record<string, unknown>).event === 'completion_error',
+      );
+      expect(errorCall).toBeDefined();
+      const logPayload = errorCall?.[0] as Record<string, unknown>;
+      expect(JSON.stringify(logPayload)).not.toContain(secret);
+      expect(logPayload.failureKind).toBe('sdk-api-call-error');
+      expect((logPayload.errorMessage as string).length).toBeLessThanOrEqual(
+        ERROR_MESSAGE_MAX_CHARS + TRUNCATION_SUFFIX.length,
+      );
+      expect(logPayload.responseBodySnippet).toBe('{"error":"[redacted]"}');
+      errorSpy.mockRestore();
+    });
+
+    it('summarizes RetryError with a redacted one-level lastError drill-down and attempt count', async () => {
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const req = createRequest({
+        body: {
+          providerId: 'anthropic',
+          modelId: 'throw-retry-error',
+          request: { messages: [{ role: 'user', content: 'x' }], maxTokens: 1000 },
+          structured: true,
+        },
+      });
+
+      const res = await handleProxyRequest(req, defaultEnv);
+      expect(res.status).toBe(500);
+
+      const errorCall = errorSpy.mock.calls.find(([payload]) =>
+        typeof payload === 'object'
+        && payload !== null
+        && (payload as Record<string, unknown>).event === 'completion_error',
+      );
+      const logPayload = errorCall?.[0] as Record<string, unknown>;
+      expect(logPayload.failureKind).toBe('sdk-retry-error');
+      expect(logPayload.retryAttempts).toBe(3);
+
+      const lastError = logPayload.lastError as Record<string, unknown>;
+      expect(lastError).toBeDefined();
+      expect(lastError.failureKind).toBe('sdk-api-call-error');
+      expect(lastError.statusCode).toBe(529);
+      expect(lastError.responseBodySnippet).toBe('{"error":"[redacted]"}');
+      // The nested lastError never drills down further (one level only).
+      expect(lastError.lastError).toBeUndefined();
+      // The nested private prompt never leaks.
+      expect(JSON.stringify(logPayload)).not.toContain('nested secret prompt');
+      errorSpy.mockRestore();
+    });
+
+    it('records NoObjectGeneratedError output as a length only, never content', async () => {
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const rawOutput = 'PRIVATE MODEL OUTPUT DERIVED FROM SOURCE MATERIAL '.repeat(10);
+      const req = createRequest({
+        body: {
+          providerId: 'anthropic',
+          modelId: 'throw-no-object',
+          request: { messages: [{ role: 'user', content: 'x' }], maxTokens: 1000 },
+          structured: true,
+        },
+      });
+
+      const res = await handleProxyRequest(req, defaultEnv);
+      expect(res.status).toBe(500);
+
+      const errorCall = errorSpy.mock.calls.find(([payload]) =>
+        typeof payload === 'object'
+        && payload !== null
+        && (payload as Record<string, unknown>).event === 'completion_error',
+      );
+      const logPayload = errorCall?.[0] as Record<string, unknown>;
+      expect(logPayload.failureKind).toBe('sdk-no-object-generated');
+      expect(logPayload.textChars).toBe(rawOutput.length);
+      // The raw model output content never appears in the log.
+      expect(JSON.stringify(logPayload)).not.toContain('PRIVATE MODEL OUTPUT');
       errorSpy.mockRestore();
     });
 

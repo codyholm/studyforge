@@ -1,4 +1,5 @@
 import type { ZodSchema } from 'zod';
+import { UpstreamHttpError } from './errors.js';
 import type {
   Transport,
   TransportRequest,
@@ -93,7 +94,7 @@ export class FetchTransport implements Transport {
 
     if (!response.ok) {
       const errorText = await response.text();
-      throw new Error(`Upstream error (${response.status}): ${errorText || response.statusText}`);
+      throw new UpstreamHttpError(response.status, errorText, request.providerId, request.apiKey);
     }
 
     const reader = response.body?.getReader();
@@ -171,7 +172,7 @@ export class FetchTransport implements Transport {
 
     if (!response.ok) {
       const errorText = await response.text();
-      throw new Error(`Upstream error (${response.status}): ${errorText || response.statusText}`);
+      throw new UpstreamHttpError(response.status, errorText, request.providerId, request.apiKey);
     }
 
     const raw = (await response.json()) as Record<string, unknown>;
@@ -201,7 +202,7 @@ export class FetchTransport implements Transport {
 
     if (!response.ok) {
       const errorText = await response.text();
-      throw new Error(`Upstream error (${response.status}): ${errorText || response.statusText}`);
+      throw new UpstreamHttpError(response.status, errorText, request.providerId, request.apiKey);
     }
 
     const raw = (await response.json()) as Record<string, unknown>;

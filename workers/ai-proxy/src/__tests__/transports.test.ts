@@ -7,6 +7,7 @@
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { AI_BUDGETS } from '../budgets.js';
+import { UpstreamHttpError } from '../transports/errors.js';
 import type { TransportRequest } from '../transports/types.js';
 import {
   SYNTHETIC_SEARCH_MAX_QUERY_CHARS,
@@ -730,7 +731,7 @@ describe('FetchTransport', () => {
       );
     });
 
-    it('throws on upstream error', async () => {
+    it('throws a structured UpstreamHttpError (fixed message) on upstream error', async () => {
       vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
         ok: false,
         status: 500,
@@ -738,9 +739,111 @@ describe('FetchTransport', () => {
         statusText: 'Internal Server Error',
       }));
 
-      await expect(
-        transport.complete(createRequest()),
-      ).rejects.toThrow(/Upstream error/);
+      // Anthropic path (createRequest defaults to providerId 'anthropic').
+      const error = await transport.complete(createRequest()).catch((e) => e);
+
+      expect(error).toBeInstanceOf(UpstreamHttpError);
+      expect(error.message).toBe('Upstream provider request failed');
+      expect(error.status).toBe(500);
+      expect(error.provider).toBe('anthropic');
+      // Non-JSON body collapses to the redacted marker — never the raw text.
+      expect(error.responseBodySnippet).toBe('[redacted]');
+      expect(error.responseBodySnippet).not.toContain('Internal Server Error');
+    });
+
+    it('redacts and bounds a hostile upstream body on the OpenAI complete path', async () => {
+      const HOSTILE_SECRET = 'sk-live-FAKE-SECRET-doNotLog-9f8e7d';
+      const hostileBody = JSON.stringify({
+        error: `provider exploded: ${HOSTILE_SECRET}`,
+        prompt: 'the full user prompt with private source material',
+        apiKey: HOSTILE_SECRET,
+        nested: { token: HOSTILE_SECRET },
+      });
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
+        ok: false,
+        status: 502,
+        text: async () => hostileBody,
+        statusText: 'Bad Gateway',
+      }));
+
+      const error = await transport
+        .complete(createRequest({ providerId: 'openai' }))
+        .catch((e) => e);
+
+      expect(error).toBeInstanceOf(UpstreamHttpError);
+      expect(error.message).toBe('Upstream provider request failed');
+      expect(error.status).toBe(502);
+      // Only the allowlisted `error` key survives, and its value is redacted.
+      expect(error.responseBodySnippet).toBe('{"error":"[redacted]"}');
+      // The fake secret and the raw prompt appear NOWHERE on the error.
+      const serialized = JSON.stringify({
+        message: error.message,
+        snippet: error.responseBodySnippet,
+        status: error.status,
+        provider: error.provider,
+      });
+      expect(serialized).not.toContain(HOSTILE_SECRET);
+      expect(serialized).not.toContain('private source material');
+      expect(error.message).not.toContain(HOSTILE_SECRET);
+      expect(error.responseBodySnippet).not.toContain(HOSTILE_SECRET);
+    });
+
+    it('scrubs the request API key from the upstream snippet even inside an allowlisted value', async () => {
+      // Parity with the synthetic-search path (the error-handling review): the request's
+      // own BYOK key is passed as secretsToScrub, so a key echoed by the provider
+      // inside an allowlisted-key string value cannot survive on the error.
+      const apiKey = 'sk-live-SMUGGLED-BYOK-KEY-abc123';
+      const hostileBody = JSON.stringify({
+        error: `auth rejected for ${apiKey}`,
+        debug_key: apiKey,
+      });
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
+        ok: false,
+        status: 401,
+        text: async () => hostileBody,
+        statusText: 'Unauthorized',
+      }));
+
+      const error: UpstreamHttpError = await transport
+        .complete(createRequest({ providerId: 'openai', apiKey }))
+        .catch((e) => e);
+
+      expect(error).toBeInstanceOf(UpstreamHttpError);
+      expect(error.status).toBe(401);
+      expect(error.responseBodySnippet).toBe('{"error":"[redacted]"}');
+      expect(error.responseBodySnippet).not.toContain(apiKey);
+      expect(error.message).not.toContain(apiKey);
+
+      // Direct construction pins the scrub wiring: the key never survives, whereas
+      // omitting it (no secretsToScrub) still redacts structurally — both safe.
+      const direct = new UpstreamHttpError(401, hostileBody, 'openai', apiKey);
+      expect(direct.responseBodySnippet).not.toContain(apiKey);
+    });
+
+    it('throws a structured UpstreamHttpError from the OpenAI-compatible stream path', async () => {
+      const HOSTILE_SECRET = 'sk-live-STREAM-SECRET-a1b2c3';
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
+        ok: false,
+        status: 429,
+        text: async () => JSON.stringify({ error: 'rate limited', debug_token: HOSTILE_SECRET }),
+        statusText: 'Too Many Requests',
+      }));
+
+      let caught: unknown;
+      try {
+        // Consume the async generator so the pre-stream fetch runs.
+        for await (const _chunk of transport.stream(createRequest({ providerId: 'openai' }))) {
+          // no-op
+        }
+      } catch (error) {
+        caught = error;
+      }
+
+      expect(caught).toBeInstanceOf(UpstreamHttpError);
+      expect((caught as UpstreamHttpError).message).toBe('Upstream provider request failed');
+      expect((caught as UpstreamHttpError).status).toBe(429);
+      expect((caught as UpstreamHttpError).responseBodySnippet).toBe('{"error":"[redacted]"}');
+      expect((caught as UpstreamHttpError).responseBodySnippet).not.toContain(HOSTILE_SECRET);
     });
   });
 

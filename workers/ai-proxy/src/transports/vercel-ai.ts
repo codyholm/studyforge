@@ -23,6 +23,7 @@ import type {
   WebSearchResult,
 } from '../search/types.js';
 import { WebSearchError } from '../search/types.js';
+import { StructuredResponseParseError } from './errors.js';
 import type {
   Transport,
   TransportRequest,
@@ -505,8 +506,11 @@ export class VercelAITransport implements Transport {
       let parsed: unknown;
       try {
         parsed = JSON.parse(result.text);
-      } catch {
-        throw new Error('Synthetic structured generation returned invalid JSON');
+      } catch (error) {
+        throw new StructuredResponseParseError(
+          'Synthetic structured generation returned invalid JSON',
+          { cause: error },
+        );
       }
       schema.parse(parsed);
 

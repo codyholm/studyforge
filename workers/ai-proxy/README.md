@@ -67,6 +67,44 @@ byte-identical handling. `/v1/parse` shares the completion auth path
 stale client's key would land unused in the request context, since the parse
 handler never reads it.
 
+## Debugging completion failures (safe tail workflow)
+
+Every `/v1/complete` failure emits a structured `completion_error` log line and a
+normalized client response. Tail production with:
+
+```bash
+npm exec -- wrangler tail            # or: wrangler tail --format=pretty
+```
+
+A `completion_error` log line carries `requestId`, `stage`, `providerId`,
+`modelId`, `authType`, `structured`/`stream`, `bodyChars` (approximate request
+size), `durationMs`, a **bounded** `errorMessage`, a **redacted** `responseBodySnippet`,
+and a typed `failureKind`. `RetryError`s additionally carry `retryAttempts` and a
+one-level, fully-redacted `lastError` summary; `NoObjectGeneratedError`s carry
+`textChars` (the length of the failed model output — never its content).
+
+`failureKind` is one of:
+
+| `failureKind` | Meaning |
+|---|---|
+| `sdk-no-object-generated` | The model returned output that failed structured-object validation. |
+| `sdk-retry-error` | The SDK exhausted its retries; see `retryAttempts` + `lastError`. |
+| `sdk-api-call-error` | The provider API call failed (see `statusCode`/`code`). |
+| `schema-validation` | The Worker's own `schema.parse` rejected the generated JSON. |
+| `provider-http-status` | Non-2xx upstream response (fallback transport `UpstreamHttpError`, or any status-bearing error). |
+| `worker-timeout` | The SDK's `timeout: { totalMs }` fired (`AbortSignal.timeout` → `TimeoutError`). |
+| `unknown` | Anything else. |
+
+**Why messages are bounded/redacted.** `errorMessage` is always trimmed and capped
+(`ERROR_MESSAGE_MAX_CHARS`), and any upstream body snippet is parsed, key-allowlisted,
+and redacted (`sanitizeJsonSnippet`) so secrets, full prompts, source material, and raw
+provider bodies never reach logs or client payloads. The fallback `FetchTransport` throws
+a structured `UpstreamHttpError` with a fixed message rather than embedding raw response
+text. Normal clients receive `{ error: 'Proxy request failed', requestId, failureKind }`;
+admin-bypass clients (`X-Admin-Bypass`, debug only) additionally receive `details` with the
+bounded/redacted diagnostic string. Correlate a client report to a log line via `requestId`
+(the client's `X-Request-ID`).
+
 ## Endpoints
 
 - `POST /v1/complete`
