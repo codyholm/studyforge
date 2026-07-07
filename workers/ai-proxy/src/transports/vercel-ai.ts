@@ -11,6 +11,7 @@ import { createGoogleGenerativeAI } from '@ai-sdk/google';
 import { createOpenAI } from '@ai-sdk/openai';
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import type { ZodSchema } from 'zod';
+import { parseLlmJsonObject } from '../llm-json.js';
 import { AI_BUDGETS } from '../budgets.js';
 import {
   SyntheticSearchAdapter,
@@ -503,19 +504,29 @@ export class VercelAITransport implements Transport {
         providerOptions: syntheticJsonModeProviderOptions(request.providerId),
       });
 
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(result.text);
-      } catch (error) {
+      // Kimi occasionally wraps JSON-object-mode output in markdown fences or
+      // leaves trailing commas. Reuse the shared repair parser (the same module
+      // the non-structured fallback path uses) instead of a plain JSON.parse so
+      // a repairable-but-near-valid response still succeeds. The raw model text
+      // is never embedded in the error — the fixed StructuredResponseParseError
+      // message preserves the redaction contract.
+      const parsed = parseLlmJsonObject(result.text);
+      if (!parsed.ok) {
         throw new StructuredResponseParseError(
           'Synthetic structured generation returned invalid JSON',
-          { cause: error },
+          { cause: parsed.error },
         );
       }
-      schema.parse(parsed);
+      const validated = schema.parse(parsed.value);
 
       return {
-        content: result.text,
+        // Return the schema-validated object as canonical JSON. The mobile
+        // ProxyAdapter re-parses this content with a plain JSON.parse, so raw
+        // fenced or trailing-comma text would fail downstream even after a
+        // successful repair here. Serializing the validated object (not the raw
+        // parsed value) mirrors the non-Synthetic branch's invariant that
+        // content is always the schema-validated object.
+        content: JSON.stringify(validated),
         usage: mapUsage(result.totalUsage),
         finishReason: result.finishReason,
         sources: extractSources(result.sources),
