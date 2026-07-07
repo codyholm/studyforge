@@ -30,16 +30,22 @@ function hourWindow(now: number): number {
   return Math.floor(now / 3_600_000);
 }
 
-function limitForAuthType(authType: AuthType): number {
-  if (authType === 'free') return 1;
-  if (authType === 'credits') return 10;
-  return 30; // byok
+// Server policy — worker-local, not shared with the mobile app's AI_BUDGETS.
+export const RATE_LIMITS_PER_HOUR = {
+  generation: { free: 1, credits: 10, byok: 30 },
+  sourceVerification: { free: 10, credits: 60, byok: 120 },
+} as const;
+
+export function limitForAuthType(authType: AuthType): number {
+  if (authType === 'free') return RATE_LIMITS_PER_HOUR.generation.free;
+  if (authType === 'credits') return RATE_LIMITS_PER_HOUR.generation.credits;
+  return RATE_LIMITS_PER_HOUR.generation.byok;
 }
 
-function sourceVerificationLimitForAuthType(authType: AuthType): number {
-  if (authType === 'free') return 10;
-  if (authType === 'credits') return 60;
-  return 120; // byok
+export function sourceVerificationLimitForAuthType(authType: AuthType): number {
+  if (authType === 'free') return RATE_LIMITS_PER_HOUR.sourceVerification.free;
+  if (authType === 'credits') return RATE_LIMITS_PER_HOUR.sourceVerification.credits;
+  return RATE_LIMITS_PER_HOUR.sourceVerification.byok;
 }
 
 // ---------------------------------------------------------------------------
