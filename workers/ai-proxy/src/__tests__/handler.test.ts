@@ -10,17 +10,49 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { Buffer } from 'node:buffer';
 import { strToU8, zipSync } from 'fflate';
 import { handleProxyRequest, stripByokKey } from '../handler.js';
+import { VercelAITransport } from '../transports/vercel-ai.js';
 import { AI_BUDGETS } from '../budgets.js';
 import { ERROR_MESSAGE_MAX_CHARS, TRUNCATION_SUFFIX } from '../redaction.js';
 import * as rateLimit from '../rate-limit.js';
 import * as dnsResolve from '../dns-resolve.js';
 import type { ProxyCompletionRequest, ProxyEnv } from '../types.js';
 
+// A re-armable rendezvous used to deterministically park a completion inside
+// the transport (after it has claimed the idempotency key, before it resolves)
+// so a second concurrent request can observe the in-progress (202) replay path.
+const { hang } = vi.hoisted(() => {
+  const hang = {
+    reached: () => {},
+    reachedPromise: Promise.resolve<void>(undefined),
+    gate: Promise.resolve<void>(undefined),
+    release: () => {},
+    arm() {
+      hang.reachedPromise = new Promise<void>((resolve) => { hang.reached = resolve; });
+      hang.gate = new Promise<void>((resolve) => { hang.release = resolve; });
+    },
+  };
+  return { hang };
+});
+
 // Mock transports and rate limiting
 vi.mock('../transports/vercel-ai.js', () => ({
   VercelAITransport: class {
     name = 'vercel-ai';
     async complete(request: { providerId: string; modelId: string }) {
+      if (request.modelId === 'hang-until-released') {
+        // Signal that the idempotency key is already claimed and we are parked
+        // upstream, then block until the test releases us.
+        hang.reached();
+        await hang.gate;
+        return {
+          content: 'released response',
+          usage: { inputTokens: 1, outputTokens: 1 },
+          finishReason: 'stop',
+          stepCount: 1,
+          toolCallCount: 0,
+        };
+      }
+
       if (request.modelId === 'throw-synthetic-search') {
         const error = new Error('Synthetic search failed with HTTP 401');
         error.name = 'WebSearchError';
@@ -214,6 +246,8 @@ vi.mock('../transports/fetch.js', () => ({
 vi.mock('../rate-limit.js', () => ({
   checkRateLimit: vi.fn().mockResolvedValue({ allowed: true }),
   checkSourceVerificationRateLimit: vi.fn().mockResolvedValue({ allowed: true }),
+  // combined pre-upstream throttle + attempt record for /v1/complete.
+  checkAndRecordAttempt: vi.fn().mockResolvedValue({ allowed: true }),
   enterActiveRequest: vi.fn().mockReturnValue(true),
   leaveActiveRequest: vi.fn(),
   recordUsage: vi.fn(),
@@ -384,6 +418,7 @@ describe('handleProxyRequest', () => {
     vi.clearAllMocks();
     vi.mocked(rateLimit.checkRateLimit).mockResolvedValue({ allowed: true });
     vi.mocked(rateLimit.checkSourceVerificationRateLimit).mockResolvedValue({ allowed: true });
+    vi.mocked(rateLimit.checkAndRecordAttempt).mockResolvedValue({ allowed: true });
     vi.mocked(rateLimit.enterActiveRequest).mockReturnValue(true);
     vi.mocked(dnsResolve.resolveHostIps).mockResolvedValue([]);
   });
@@ -2014,8 +2049,11 @@ describe('handleProxyRequest', () => {
       expect(res.status).toBe(200);
       expect(body.content).toBe('synthetic response');
       expect(body.usage).toEqual({ inputTokens: 10, outputTokens: 20 });
+      // the completion path now counts the attempt up front via
+      // checkAndRecordAttempt (one timing) rather than recordUsage-on-success.
       expect(rateLimit.checkRateLimit).toHaveBeenCalledWith('test-device', 'byok', undefined, undefined);
-      expect(rateLimit.recordUsage).toHaveBeenCalledWith('test-device', 'byok', undefined, undefined);
+      expect(rateLimit.checkAndRecordAttempt).toHaveBeenCalledWith('test-device', 'byok', undefined, undefined);
+      expect(rateLimit.recordUsage).not.toHaveBeenCalled();
 
       const usageCall = logSpy.mock.calls.find(([payload]) =>
         typeof payload === 'object'
@@ -2376,6 +2414,261 @@ describe('handleProxyRequest', () => {
 
       const body = await res.json() as Record<string, unknown>;
       expect(body.content).toBe('fetch response');
+    });
+  });
+
+  // -----------------------------------------------------------------------
+  // Idempotency replay — first-ever coverage. These PIN the CURRENT
+  // per-isolate replay behavior so the attempt-accounting rework around the
+  // try/catch cannot silently regress it.
+  // -----------------------------------------------------------------------
+  describe('idempotency replay', () => {
+    function completionBody(modelId = 'claude-sonnet') {
+      return {
+        providerId: 'anthropic',
+        modelId,
+        request: { messages: [{ role: 'user', content: 'Hello' }] },
+      };
+    }
+
+    it('replays a completed request (200) for a repeated request id + identical body', async () => {
+      const headers = { 'X-Request-ID': 'idem-cached-200' };
+      const body = completionBody();
+
+      const first = await handleProxyRequest(createRequest({ headers, body }), defaultEnv);
+      expect(first.status).toBe(200);
+
+      const second = await handleProxyRequest(createRequest({ headers, body }), defaultEnv);
+      expect(second.status).toBe(200);
+      const secondBody = await second.json() as Record<string, unknown>;
+      expect(secondBody.content).toBe('mock response');
+    });
+
+    it('returns 409 for a repeated request id with a different body', async () => {
+      const headers = { 'X-Request-ID': 'idem-conflict-409' };
+
+      const first = await handleProxyRequest(
+        createRequest({ headers, body: completionBody() }),
+        defaultEnv,
+      );
+      expect(first.status).toBe(200);
+
+      const second = await handleProxyRequest(
+        createRequest({
+          headers,
+          body: {
+            providerId: 'anthropic',
+            modelId: 'claude-sonnet',
+            request: { messages: [{ role: 'user', content: 'DIFFERENT payload' }] },
+          },
+        }),
+        defaultEnv,
+      );
+      expect(second.status).toBe(409);
+      const secondBody = await second.json() as Record<string, unknown>;
+      expect(secondBody.error).toBe('Idempotency key conflict for different payload');
+    });
+
+    it('returns 202 while a request with the same id is still in progress', async () => {
+      const headers = { 'X-Request-ID': 'idem-inprogress-202' };
+      const body = completionBody('hang-until-released');
+
+      hang.arm();
+      const inFlight = handleProxyRequest(createRequest({ headers, body }), defaultEnv);
+      // Wait until the first request has claimed the idempotency key and parked
+      // in the (mocked) transport.
+      await hang.reachedPromise;
+
+      const concurrent = await handleProxyRequest(createRequest({ headers, body }), defaultEnv);
+      expect(concurrent.status).toBe(202);
+      const concurrentBody = await concurrent.json() as Record<string, unknown>;
+      expect(concurrentBody.status).toBe('in_progress');
+
+      hang.release();
+      const settled = await inFlight;
+      expect(settled.status).toBe(200);
+    });
+  });
+
+  // -----------------------------------------------------------------------
+  // Attempt accounting. Every expensive attempt is counted at ONE
+  // timing (up front, in checkAndRecordAttempt) regardless of outcome, so
+  // failed-but-expensive upstream calls are no longer free to retry. Several of
+  // these are RED until the M2 funnel wiring lands.
+  // -----------------------------------------------------------------------
+  describe('attempt accounting', () => {
+    it('records an attempt for a FAILED structured completion', async () => {
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+      vi.spyOn(console, 'log').mockImplementation(() => {});
+      const req = createRequest({
+        body: {
+          providerId: 'anthropic',
+          modelId: 'throw-structured',
+          request: { messages: [{ role: 'user', content: 'Generate' }], maxTokens: 1000 },
+          structured: true,
+        },
+      });
+
+      const res = await handleProxyRequest(req, defaultEnv);
+      expect(res.status).toBe(500);
+      // The attempt is charged even though the upstream call threw.
+      expect(rateLimit.checkAndRecordAttempt).toHaveBeenCalledWith(
+        'test-device',
+        'byok',
+        undefined,
+        undefined,
+      );
+      // The success-only legacy record is never used on the completion path.
+      expect(rateLimit.recordUsage).not.toHaveBeenCalled();
+    });
+
+    it('records an attempt for a FAILED synthetic-search completion', async () => {
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+      vi.spyOn(console, 'log').mockImplementation(() => {});
+      const req = createRequest({
+        body: {
+          stage: 'research',
+          providerId: 'synthetic',
+          modelId: 'throw-synthetic-search',
+          request: {
+            messages: [{ role: 'user', content: 'Search' }],
+            maxTokens: 32000,
+            tools: ['web_search'],
+          },
+        },
+      });
+
+      const res = await handleProxyRequest(req, defaultEnv);
+      expect(res.status).toBe(500);
+      expect(rateLimit.checkAndRecordAttempt).toHaveBeenCalledWith(
+        'test-device',
+        'byok',
+        undefined,
+        undefined,
+      );
+    });
+
+    it('records exactly one attempt for a SUCCESSFUL completion (no double-count, no legacy recordUsage)', async () => {
+      vi.spyOn(console, 'log').mockImplementation(() => {});
+      const res = await handleProxyRequest(createRequest(), defaultEnv);
+      expect(res.status).toBe(200);
+      expect(rateLimit.checkAndRecordAttempt).toHaveBeenCalledTimes(1);
+      expect(rateLimit.recordUsage).not.toHaveBeenCalled();
+    });
+
+    it('counts a STREAMING attempt up front at the same single timing', async () => {
+      const req = createRequest({
+        body: {
+          providerId: 'anthropic',
+          modelId: 'claude-sonnet',
+          request: { messages: [{ role: 'user', content: 'Hello' }] },
+          stream: true,
+        },
+      });
+
+      const res = await handleProxyRequest(req, defaultEnv);
+      expect(res.status).toBe(200);
+      expect(res.headers.get('Content-Type')).toBe('text/event-stream');
+      expect(rateLimit.checkAndRecordAttempt).toHaveBeenCalledWith(
+        'test-device',
+        'byok',
+        undefined,
+        undefined,
+      );
+      // No eager legacy record — streaming and non-streaming share one timing.
+      expect(rateLimit.recordUsage).not.toHaveBeenCalled();
+    });
+
+    it('does NOT record an attempt when admin bypass matches', async () => {
+      vi.spyOn(console, 'log').mockImplementation(() => {});
+      const req = createRequest({ headers: { 'X-Admin-Bypass': 'debug-secret' } });
+
+      const res = await handleProxyRequest(req, { ...defaultEnv, ADMIN_SECRET: 'debug-secret' });
+      expect(res.status).toBe(200);
+      expect(rateLimit.checkAndRecordAttempt).not.toHaveBeenCalled();
+      expect(rateLimit.recordUsage).not.toHaveBeenCalled();
+    });
+
+    it('rejects with 429 BEFORE upstream work when the attempt throttle is exhausted', async () => {
+      const completeSpy = vi.spyOn(VercelAITransport.prototype, 'complete');
+      vi.mocked(rateLimit.checkAndRecordAttempt).mockResolvedValueOnce({
+        allowed: false,
+        reason: 'Hourly rate limit exceeded.',
+        retryAfterSeconds: 99,
+      });
+      const req = createRequest();
+
+      const res = await handleProxyRequest(req, defaultEnv);
+      expect(res.status).toBe(429);
+      expect(res.headers.get('Retry-After')).toBe('99');
+      const body = await res.json() as Record<string, unknown>;
+      expect(body).toEqual({ error: 'Rate limited', details: 'Hourly rate limit exceeded.' });
+      // The throttle rejects before ANY upstream provider work is spent.
+      expect(completeSpy).not.toHaveBeenCalled();
+      // And the per-device concurrency slot is released, not leaked.
+      expect(rateLimit.leaveActiveRequest).toHaveBeenCalledWith('test-device');
+    });
+
+    it('releases the concurrency slot and 500s when the attempt record throws (no slot leak)', async () => {
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+      const completeSpy = vi.spyOn(VercelAITransport.prototype, 'complete');
+      // KV get/put rejection inside beginAttempt — the await sits outside the
+      // try/finally that releases the slot, so the handler must release it.
+      vi.mocked(rateLimit.checkAndRecordAttempt).mockRejectedValueOnce(new Error('KV put failed'));
+      const req = createRequest();
+
+      const res = await handleProxyRequest(req, defaultEnv);
+      expect(res.status).toBe(500);
+      const body = await res.json() as Record<string, unknown>;
+      expect(body).toEqual({ error: 'Rate limit accounting failed' });
+      // Slot was acquired, then released — a subsequent request for this device
+      // is not wedged at the concurrency guard.
+      expect(rateLimit.enterActiveRequest).toHaveBeenCalledWith('test-device');
+      expect(rateLimit.leaveActiveRequest).toHaveBeenCalledWith('test-device');
+      // No upstream work happened.
+      expect(completeSpy).not.toHaveBeenCalled();
+    });
+
+    it('logs a single completion_attempt with outcome=failure on the catch path', async () => {
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+      const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+      const req = createRequest({
+        body: {
+          providerId: 'anthropic',
+          modelId: 'throw-structured',
+          request: { messages: [{ role: 'user', content: 'Generate' }], maxTokens: 1000 },
+          structured: true,
+        },
+      });
+
+      const res = await handleProxyRequest(req, defaultEnv);
+      expect(res.status).toBe(500);
+
+      const attemptCalls = logSpy.mock.calls.filter(([payload]) =>
+        typeof payload === 'object'
+        && payload !== null
+        && (payload as Record<string, unknown>).event === 'completion_attempt',
+      );
+      expect(attemptCalls).toHaveLength(1);
+      expect(attemptCalls[0][0]).toMatchObject({
+        event: 'completion_attempt',
+        authType: 'byok',
+        outcome: 'failure',
+      });
+    });
+
+    it('logs a single completion_attempt with outcome=success on the happy path', async () => {
+      const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+      const res = await handleProxyRequest(createRequest(), defaultEnv);
+      expect(res.status).toBe(200);
+
+      const attemptCalls = logSpy.mock.calls.filter(([payload]) =>
+        typeof payload === 'object'
+        && payload !== null
+        && (payload as Record<string, unknown>).event === 'completion_attempt',
+      );
+      expect(attemptCalls).toHaveLength(1);
+      expect(attemptCalls[0][0]).toMatchObject({ event: 'completion_attempt', outcome: 'success' });
     });
   });
 

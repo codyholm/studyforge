@@ -1,4 +1,5 @@
 import {
+  checkAndRecordAttempt,
   checkRateLimit,
   checkSourceVerificationRateLimit,
   enterActiveRequest,
@@ -1000,6 +1001,42 @@ async function recordRequestUsage(context: RequestContext, env: ProxyEnv): Promi
   await recordUsage(context.deviceId, context.authType, env.RATE_LIMIT, context.clientIp);
 }
 
+type AttemptOutcome = 'success' | 'failure';
+
+// the /v1/complete accounting funnel. `beginAttempt` throttles AND
+// records the attempt up front (one timing, before upstream work) so a
+// failed-but-expensive attempt is counted just like a successful one.
+// `completeAttempt` records the OUTCOME distinctly so operators can read
+// "N attempts, M successes" from a single log key. All /v1/complete quota
+// writes flow through this pair; DeviceGuardDO (beginRequest/
+// completeRequest RPC) is the chosen atomic replacement for the internals
+//, so the shape is deliberately DO-ready.
+async function beginAttempt(
+  context: RequestContext,
+  env: ProxyEnv,
+): Promise<{ allowed: boolean; retryAfterSeconds?: number; reason?: string }> {
+  if (context.adminBypass) {
+    return { allowed: true };
+  }
+
+  return checkAndRecordAttempt(context.deviceId, context.authType, env.RATE_LIMIT, context.clientIp);
+}
+
+function completeAttempt(context: RequestContext, env: ProxyEnv, outcome: AttemptOutcome): void {
+  void env; // reserved for the DeviceGuardDO.completeRequest() integration.
+  if (context.adminBypass) {
+    return;
+  }
+
+  // The attempt is already counted (beginAttempt); this only marks the outcome.
+  console.log({
+    event: 'completion_attempt',
+    authType: context.authType,
+    requestId: context.requestId,
+    outcome,
+  });
+}
+
 function extractDocxText(bytes: Uint8Array): string {
   const files = unzipSync(bytes);
   const documentXml = files['word/document.xml'];
@@ -1489,6 +1526,9 @@ export async function handleProxyRequest(request: Request, env: ProxyEnv): Promi
   const idempotencyKey = requestId ? `${deviceId}:${requestId}` : null;
   const bodyHash = hashBody(bodyText);
 
+  // Idempotency replay short-circuits (409 conflict / 202 in-progress / 200
+  // cached) run BEFORE the attempt is charged — a replayed or still-in-progress
+  // request is not a new upstream attempt and must not consume quota.
   if (idempotencyKey) {
     const existing = idempotencyStore.get(idempotencyKey);
     if (existing) {
@@ -1507,7 +1547,40 @@ export async function handleProxyRequest(request: Request, env: ProxyEnv): Promi
         return json(200, existing.response);
       }
     }
+  }
 
+  // throttle + record this attempt up front, before any upstream work,
+  // so a failed-but-expensive attempt counts exactly like a successful one.
+  // This is the single accounting timing for /v1/complete (streaming and
+  // non-streaming alike) — no eager-vs-post-success split.
+  //
+  // This await sits BETWEEN enterActiveRequest (slot acquired) and the try
+  // whose finally releases it, so a KV rejection here must release the slot
+  // itself — otherwise the per-device concurrency slot leaks and the device is
+  // wedged at 429 until the isolate recycles.
+  let attempt: { allowed: boolean; retryAfterSeconds?: number; reason?: string };
+  try {
+    attempt = await beginAttempt(context, env);
+  } catch (error) {
+    leaveActiveRequestIfNeeded();
+    console.error({
+      event: 'attempt_accounting_error',
+      authType,
+      requestId,
+      ...summarizeCompletionError(error),
+    });
+    return json(500, { error: 'Rate limit accounting failed' });
+  }
+  if (!attempt.allowed) {
+    leaveActiveRequestIfNeeded();
+    return json(
+      429,
+      { error: 'Rate limited', details: attempt.reason },
+      attempt.retryAfterSeconds ? { 'Retry-After': String(attempt.retryAfterSeconds) } : undefined,
+    );
+  }
+
+  if (idempotencyKey) {
     idempotencyStore.set(idempotencyKey, {
       hash: bodyHash,
       expiresAt: now + IDEMPOTENCY_TTL_MS,
@@ -1516,6 +1589,18 @@ export async function handleProxyRequest(request: Request, env: ProxyEnv): Promi
   }
 
   let streamingResponse = false;
+
+  // One outcome marker per request: a completion may only be logged success
+  // OR failure, never both. Guards the non-streaming success→post-success-throw
+  // path (where the catch would otherwise also fire) and the streaming path.
+  let attemptOutcomeMarked = false;
+  const markOutcome = (outcome: AttemptOutcome) => {
+    if (attemptOutcomeMarked) {
+      return;
+    }
+    attemptOutcomeMarked = true;
+    completeAttempt(context, env, outcome);
+  };
 
   try {
     const providerRoute = resolveProviderRoute(payload.providerId, authType, byokKey, env);
@@ -1542,7 +1627,8 @@ export async function handleProxyRequest(request: Request, env: ProxyEnv): Promi
       // Streaming — convert transport stream to SSE format.
       // Keep idempotency inProgress=true and active-request held until
       // the stream finishes, so concurrent requests get 202 / rejected.
-      await recordRequestUsage(context, env);
+      // The attempt was already counted up front by beginAttempt —
+      // no eager record here; only the outcome is marked when the stream ends.
 
       const stream = transport.stream(transportReq);
       const encoder = new TextEncoder();
@@ -1563,6 +1649,7 @@ export async function handleProxyRequest(request: Request, env: ProxyEnv): Promi
           try {
             const { value, done } = await stream.next();
             if (done) {
+              markOutcome('success');
               cleanupStream();
               controller.close();
               return;
@@ -1592,15 +1679,18 @@ export async function handleProxyRequest(request: Request, env: ProxyEnv): Promi
                   durationMs: Date.now() - completionStartedAt,
                 });
               }
+              markOutcome('success');
               cleanupStream();
               controller.close();
             }
           } catch (err) {
+            markOutcome('failure');
             cleanupStream();
             controller.error(err);
           }
         },
         cancel() {
+          markOutcome('failure');
           cleanupStream();
         },
       });
@@ -1628,7 +1718,10 @@ export async function handleProxyRequest(request: Request, env: ProxyEnv): Promi
       };
     }
 
-    await recordRequestUsage(context, env);
+    // Attempt already counted up front by beginAttempt; mark success.
+    // Marked BEFORE the post-success logging/idempotency writes so that if one
+    // of those throws, the catch's failure-mark is a no-op (single outcome).
+    markOutcome('success');
     logCompletionUsage({
       payload,
       result: responseMetadata,
@@ -1657,6 +1750,11 @@ export async function handleProxyRequest(request: Request, env: ProxyEnv): Promi
         idempotencyStore.set(idempotencyKey, existing);
       }
     }
+
+    // The attempt was counted up front (beginAttempt); mark it a failure so the
+    // failed-but-expensive call is no longer free/invisible to accounting.
+    // No-op if the success path already marked it (post-success throw).
+    markOutcome('failure');
 
     const summary = summarizeCompletionError(error);
     console.error({

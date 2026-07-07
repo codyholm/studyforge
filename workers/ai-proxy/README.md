@@ -167,6 +167,36 @@ source can never hold a Worker invocation open to the platform timeout.
 `timeout` is the only error category this boundary adds; it is additive to the existing
 `SourceVerifyFailureReason` union (`src/types.ts`).
 
+## Request attempts vs successful generation credits
+
+These are two different counters — do not conflate them:
+
+- **Request attempts** are what the Worker's rate limiter enforces. Every
+  expensive `/v1/complete` call that reaches upstream provider work is counted
+  **once, up front, regardless of outcome** — a provider 5xx, a timeout, a
+  search failure, or a schema-invalid generation each consume an attempt just
+  like a success does. This is deliberate: it stops a failing-but-expensive
+  generation from being retried for free. `X-Auth-Type` (`free` | `credits` |
+  `byok`) only selects the hourly attempt ceiling (1 / 10 / 30). The Worker
+  never debits a balance. Attempts that never reach upstream work are **not**
+  charged: idempotency replays (409/202/200), malformed/oversized/bad-auth 4xx
+  rejections, `/v1/parse` (CPU-only), and admin-bypass requests.
+- **Generation credits** are a separate, user-facing, client-side balance
+  (`sf:generation-credits` in the app's AsyncStorage). Credits are only spent
+  on a **successful** generation, entirely on the device — the Worker has no
+  server-side ledger and never debits credits. A failed generation consumes a
+  request attempt but does **not** cost the user a credit.
+
+To read attempts vs successes from logs, count the structured
+`completion_attempt` events and split by `outcome` (`success` | `failure`);
+`completion_usage` (status 200) and `completion_error` remain the per-outcome
+detail lines.
+
+The KV counters behind the attempt limiter are best-effort under concurrent
+isolates (an unsynchronized get-then-put); the chosen strongly-consistent
+replacement is a per-device Durable Object; see
+
+
 ## Debugging completion failures (safe tail workflow)
 
 Every `/v1/complete` failure emits a structured `completion_error` log line and a

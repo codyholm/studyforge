@@ -109,6 +109,70 @@ async function kvRecord(
   await kv.put(key, String(count + 1), { expirationTtl: 7200 });
 }
 
+// combined check-and-record for a generation ATTEMPT. Mirrors the
+// source-verification helper below — a single get-then-put so the attempt is
+// counted BEFORE upstream work, regardless of whether it later succeeds or
+// fails. This is what closes the "failed expensive attempts are free to retry"
+// gap. Uses the same window key as kvCheck/kvRecord, so the counter is shared
+// with the early enforceRequestAccess check.
+//
+// Concurrency: still an unsynchronized get-then-put — best-effort under
+// concurrent isolates (accepted interim; DeviceGuardDO is the chosen
+// atomic replacement —.
+async function kvCheckAndRecordGeneration(
+  kv: KVNamespace,
+  authType: AuthType,
+  deviceId: string,
+  now: number,
+  ip?: string,
+): Promise<{ allowed: boolean; retryAfterSeconds?: number; reason?: string }> {
+  const window = hourWindow(now);
+  const key = kvKey(authType, deviceId, window, ip);
+  const limit = limitForAuthType(authType);
+
+  const raw = await kv.get(key);
+  const count = raw ? Number(raw) : 0;
+
+  if (count >= limit) {
+    const windowStart = window * 3_600_000;
+    const retryAfterSeconds = Math.max(1, Math.ceil((windowStart + 3_600_000 - now) / 1000));
+    const reason = authType === 'free'
+      ? 'Free generation limit reached.'
+      : 'Hourly rate limit exceeded.';
+    return { allowed: false, retryAfterSeconds, reason };
+  }
+
+  // TTL of 2 hours: the current window plus one extra hour for clock skew safety
+  await kv.put(key, String(count + 1), { expirationTtl: 7200 });
+  return { allowed: true };
+}
+
+function memoryCheckAndRecordGeneration(
+  authType: AuthType,
+  deviceId: string,
+  now: number,
+  ip?: string,
+): { allowed: boolean; retryAfterSeconds?: number; reason?: string } {
+  const window = hourWindow(now);
+  const key = kvKey(authType, deviceId, window, ip);
+  const limit = limitForAuthType(authType);
+
+  const existing = memoryWindows.get(key);
+  const count = !existing || existing.startedAt !== window ? 0 : existing.count;
+
+  if (count >= limit) {
+    const windowStart = window * 3_600_000;
+    const retryAfterSeconds = Math.max(1, Math.ceil((windowStart + 3_600_000 - now) / 1000));
+    const reason = authType === 'free'
+      ? 'Free generation limit reached.'
+      : 'Hourly rate limit exceeded.';
+    return { allowed: false, retryAfterSeconds, reason };
+  }
+
+  memoryWindows.set(key, { startedAt: window, count: count + 1 });
+  return { allowed: true };
+}
+
 async function kvCheckAndRecordSourceVerification(
   kv: KVNamespace,
   authType: AuthType,
@@ -245,6 +309,25 @@ export async function checkSourceVerificationRateLimit(
   }
   warnKVFallback();
   return memoryCheckAndRecordSourceVerification(authType, deviceId, now, ip);
+}
+
+// throttle-and-record a generation attempt in one operation. Called
+// once per /v1/complete request, up front, before upstream work — so the
+// attempt is counted whether it later succeeds OR fails. Replaces the split
+// "checkRateLimit (early) + recordUsage (only on success)" accounting for the
+// completion path. Returns the throttle verdict; the caller 429s when blocked.
+export async function checkAndRecordAttempt(
+  deviceId: string,
+  authType: AuthType,
+  kv: KVNamespace | undefined,
+  ip?: string,
+  now = Date.now(),
+): Promise<{ allowed: boolean; retryAfterSeconds?: number; reason?: string }> {
+  if (kv) {
+    return kvCheckAndRecordGeneration(kv, authType, deviceId, now, ip);
+  }
+  warnKVFallback();
+  return memoryCheckAndRecordGeneration(authType, deviceId, now, ip);
 }
 
 // Concurrency tracking stays in-memory — it's per-isolate by design
