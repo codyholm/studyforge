@@ -10,7 +10,7 @@ import { strFromU8, unzipSync } from 'fflate';
 import { isKnownProviderId, resolveProviderRoute, type ProviderRoute } from './providers.js';
 import { VercelAITransport } from './transports/vercel-ai.js';
 import { FetchTransport } from './transports/fetch.js';
-import { PreNormalizationCourseSchemaSchema } from '../../../data/schema/course.schema.js';
+import { PreNormalizationCourseSchemaSchema } from './course-schema.js';
 import type { Transport, TransportRequest, TransportResult } from './transports/types.js';
 import type {
   AuthType,

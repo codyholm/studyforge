@@ -3,12 +3,12 @@ import {
   extractReadableText,
   extractTitle,
   normalizeReadableWhitespace,
-} from '../../../lib/ai/source-readability.js';
+} from './source-readability.js';
 import {
   classifyUnsafeSourceUrl,
   classifyUnsafeSourceUrlResolved,
   type SourceHostResolver,
-} from '../../../lib/ai/source-url-safety.js';
+} from './source-url-safety.js';
 import { resolveHostIps } from './dns-resolve.js';
 import { concatChunks, readBoundedStream } from './bounded-reader.js';
 import type {
