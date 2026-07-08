@@ -188,7 +188,7 @@ const ComparisonSectionSchema = z.object({
   flashcardConfig: FlashcardConfigSchema.optional(),
 });
 
-const KnownSectionSchema = z.discriminatedUnion('type', [
+export const KnownSectionSchema = z.discriminatedUnion('type', [
   OverviewSectionSchema,
   ReferenceCardsSectionSchema,
   ReferenceTableSectionSchema,
@@ -199,10 +199,47 @@ const KnownSectionSchema = z.discriminatedUnion('type', [
   ComparisonSectionSchema,
 ]);
 
-// Unknown section types pass through for forward compatibility —
-// older apps render a fallback for newer schema section types.
+// The single source of truth for "known" section type strings, used both to
+// exclude known types from the unknown-section fallback (below) and by
+// consumers that need the list at runtime (e.g. tests). Must stay in sync
+// with KnownSectionSchema's discriminant literals — the compile-time check
+// immediately below fails `tsc` if the two ever drift.
+export const KNOWN_SECTION_TYPES = [
+  'overview',
+  'reference-cards',
+  'reference-table',
+  'glossary',
+  'code-lab',
+  'deep-dive',
+  'checklist',
+  'comparison',
+] as const;
+
+type KnownSectionTypeFromList = (typeof KNOWN_SECTION_TYPES)[number];
+type KnownSectionTypeFromSchema = z.infer<typeof KnownSectionSchema>['type'];
+type AssertSameLiteralSet<A, B> = [A] extends [B] ? ([B] extends [A] ? true : never) : never;
+// If KNOWN_SECTION_TYPES and KnownSectionSchema's discriminant literals ever
+// diverge (a type added/removed from one but not the other), this line fails
+// to typecheck: the RHS becomes `never` and cannot be assigned to `true`.
+const _knownSectionTypesInSync: AssertSameLiteralSet<
+  KnownSectionTypeFromList,
+  KnownSectionTypeFromSchema
+> = true;
+void _knownSectionTypesInSync;
+
+// Unknown section types pass through for forward compatibility — older apps
+// render a fallback for newer schema section types. A `type` that matches one
+// of the KNOWN_SECTION_TYPES is explicitly excluded here: it must satisfy the
+// matching KnownSectionSchema branch instead, so a malformed known-type
+// section (e.g. `overview` missing `data`) can't silently escape validation
+// through this permissive fallback.
 const UnknownSectionSchema = z.object({
-  type: nonEmptyString,
+  type: nonEmptyString.refine(
+    (value) => !(KNOWN_SECTION_TYPES as readonly string[]).includes(value),
+    {
+      error: (issue) => `Known section type "${issue.input}" must match its schema shape.`,
+    },
+  ),
   title: nonEmptyString.optional(),
   description: nonEmptyString.optional(),
   data: z.record(z.string(), z.unknown()).optional(),
