@@ -152,6 +152,35 @@ source can never hold a Worker invocation open to the platform timeout.
   (`SOURCE_VERIFY_TOTAL_BUDGET_MS`). Once exceeded, remaining sources return a `timeout`
   failure **without** being fetched — the batch yields a partial (in-order) result set instead
   of stacking up sequential per-source timeouts.
+- A whole `/v1/source/verify` batch is **also** bounded by a self-enforced Cloudflare
+  **subrequest** budget (`SOURCE_VERIFY_SUBREQUEST_BUDGET = 45`), because every `fetch()` is a
+  subrequest: each fresh host costs an A + AAAA DoH pair (2, DNS SSRF precheck) plus a source
+  fetch, so a 25-source batch could otherwise issue 75+ subrequests and be killed by the
+  platform "too many subrequests" cap (~50 on the Free tier) *before* returning any per-source
+  results. Two mechanisms keep a full batch under the cap: (1) a **batch-scoped DoH resolver**
+  so a host repeated across sources resolves once, and (2) a shared subrequest counter that
+  reserves 2 per real DoH resolution and 1 per fetch, and never issues a fetch that would exceed
+  the budget. Once a fresh source can no longer afford a DoH pair + fetch, it and every remaining
+  source fail with the existing `timeout` reason (partial results, HTTP 200, never a platform
+  error); a resolver that cannot afford a DoH pair **refuses** it and the source aborts *before*
+  fetching, so the SSRF precheck is never silently skipped to save budget. A DoH resolution that
+  fails at the transport layer is **not** cached, so a later same-host source retries rather than
+  reusing a stale fail-open. KV throttle ops are excluded from the counter (covered by the
+  45-vs-50 headroom).
+
+  **Cache lifetime / residual risk:** the batch-scoped resolver's cache lives for one batch (up
+  to the ~25s `SOURCE_VERIFY_TOTAL_BUDGET_MS` window) — longer than the old per-source-chain
+  reuse (bounded by the 10s `SOURCE_FETCH_TIMEOUT_MS`), but still short-lived and **never**
+  persisted across isolate requests. A *successful* DoH answer is now trusted for the rest of the
+  batch, so a source verified early and a later same-host source share one resolution — the same
+  time-of-check-to-time-of-use family as the DNS-rebinding note above, bounded to the batch
+  window (not a new isolate-lifetime cache).
+
+  **Tier note:** `SOURCE_VERIFY_SUBREQUEST_BUDGET` is a static, tier-unaware constant. Any batch
+  with more than ~15 unique-host sources degrades to a `timeout` tail on **any** plan until the
+  constant is raised — it is not a Free-tier-only limit. On a paid plan (subrequest cap ≈1000)
+  the budget still never lets a batch die with a platform error; it just caps how many sources
+  one invocation verifies. Raise the constant to widen that ceiling.
 
 **Stable error categories** (roadmap: "body too large, fetch timeout, upstream unreadable"):
 

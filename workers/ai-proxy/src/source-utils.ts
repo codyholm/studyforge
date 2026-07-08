@@ -50,6 +50,37 @@ const SOURCE_FETCH_TIMEOUT_MS = 10_000;
 // normal Worker runtime, not the workflow sandbox, so wall-clock reads are fine.
 const SOURCE_VERIFY_TOTAL_BUDGET_MS = 25_000;
 
+// The worker enforces its own Cloudflare subrequest budget for a
+// /v1/source/verify batch so a large batch degrades to partial per-source results
+// instead of dying with a platform "too many subrequests" resource error. Every
+// fetch() is a subrequest: each fresh host costs an A + AAAA DoH pair (2, see
+// dns-resolve.ts resolveHostIps) plus one source fetch; hosts repeated across the
+// batch reuse the ONE batch-scoped resolver below (0 extra DoH). 45 = the documented
+// Free-tier cap (50) minus headroom for the batch's 2 KV throttle ops plus margin
+// (KV binding ops are NOT counted here). On a paid plan the higher cap simply never
+// trips this; it stays as graceful-degradation insurance. Exported for its tests.
+export const SOURCE_VERIFY_SUBREQUEST_BUDGET = 45;
+
+// A DoH resolution issues an A + AAAA pair, so it costs 2 subrequests; a source or
+// redirect fetch costs 1. A brand-new source therefore needs at least a DoH pair plus
+// one fetch = 3 subrequests before it can be verified.
+const DOH_SUBREQUEST_COST = 2;
+const SOURCE_FETCH_SUBREQUEST_COST = 1;
+const MIN_SOURCE_SUBREQUEST_COST = DOH_SUBREQUEST_COST + SOURCE_FETCH_SUBREQUEST_COST;
+
+// Shared mutable subrequest budget threaded through one verify batch. `remaining` is
+// decremented at the moment a subrequest is actually ISSUED — a DoH pair inside the
+// resolver, a source fetch at the fetch site — never speculatively, so it can never go
+// negative. `exhausted` is a sticky flag the resolver raises when it has to REFUSE a
+// DoH pair it cannot afford: the caller must then abort that source with 'timeout'
+// BEFORE fetching, so we never fetch a URL whose DNS we could not check. A refused
+// resolve must NOT silently become a fail-open (that would drop the SSRF
+// precheck to save budget).
+interface SubrequestBudget {
+  remaining: number;
+  exhausted: boolean;
+}
+
 // AbortSignal.timeout rejects a fetch (or aborts a body-stream read) with a
 // TimeoutError; a manual abort surfaces as AbortError. Both mean "we hit our own
 // deadline", distinct from an upstream connection failure.
@@ -150,28 +181,64 @@ async function readResponsePrefix(response: Response, maxBytes: number): Promise
   return new TextDecoder('utf-8', { fatal: false }).decode(bytes);
 }
 
-// Memoizes DoH resolution per hostname for the lifetime of a single fetch chain
-// so following redirects across the same host does not re-resolve it. Caching the
-// in-flight promise also collapses concurrent lookups for the same host.
-function createRequestHostResolver(): SourceHostResolver {
+// Memoizes DoH resolution per hostname so following redirects across the same host
+// does not re-resolve it. Caching the in-flight promise also collapses concurrent
+// lookups for the same host. When a batch `budget` is threaded in through
+// verifySourceUrls, the same resolver is shared across every source, so a host
+// repeated across the batch resolves once; the scrape path passes no budget and gets
+// a fresh per-chain resolver (today's behavior, unchanged).
+//
+// This closure is the single DoH accounting point: classifyUnsafeSourceUrlResolved
+// only calls it for a real (non-IP-literal) hostname, and the cache collapses repeats,
+// so a cache MISS is exactly the cost-2 case and a cache HIT is exactly cost-0 — no
+// need to re-derive IP-literal-ness here.
+function createRequestHostResolver(budget?: SubrequestBudget): SourceHostResolver {
   const cache = new Map<string, Promise<string[]>>();
   return (hostname: string) => {
     const cached = cache.get(hostname);
     if (cached) {
-      return cached;
+      return cached; // cache hit: 0 subrequests
     }
-    const pending = resolveHostIps(hostname);
+    if (budget) {
+      if (budget.remaining < DOH_SUBREQUEST_COST) {
+        // Can't afford the A + AAAA pair. Raise the sticky flag and refuse: the caller
+        // sees it and fails the source 'timeout' before any fetch, so a budget-refused
+        // resolve never degrades into a silent SSRF fail-open.
+        budget.exhausted = true;
+        return Promise.reject(new Error('source-verify subrequest budget exhausted'));
+      }
+      budget.remaining -= DOH_SUBREQUEST_COST; // reserve the A + AAAA subrequests
+    }
+    // Cache the in-flight promise so redirects/repeats within the batch reuse it, but
+    // evict it if it REJECTS: a transport-level DoH failure must not stay cached and
+    // fail-open for every later same-host source in the batch — dropping it lets a
+    // later same-host source retry (reserving a fresh DoH pair through the guard
+    // above). The 2 already reserved are NOT refunded: those fetches were genuinely
+    // issued, so the budget must keep counting them (a retry reserves a fresh 2 and
+    // still cannot overrun). Successful resolutions stay cached for the batch.
+    const pending = resolveHostIps(hostname).catch((error) => {
+      cache.delete(hostname);
+      throw error;
+    });
     cache.set(hostname, pending);
     return pending;
   };
 }
 
-export async function fetchWithManualRedirects(rawUrl: string): Promise<
+export async function fetchWithManualRedirects(
+  rawUrl: string,
+  options?: { resolve?: SourceHostResolver; budget?: SubrequestBudget },
+): Promise<
   | { ok: true; response: Response; finalUrl: string }
   | { ok: false; reason: SourceVerifyFailureReason; message: string }
 > {
   let currentUrl = rawUrl;
-  const resolve = createRequestHostResolver();
+  // Reuse the batch-scoped resolver when provided (verifySourceUrls) so hosts
+  // repeated across the whole batch share one DoH resolution; otherwise (scrape path)
+  // a fresh per-chain resolver keeps today's behavior exactly. The optional batch
+  // budget bounds this chain's fetch subrequests; when absent, no budget is enforced.
+  const resolve = options?.resolve ?? createRequestHostResolver();
+  const budget = options?.budget;
   // One budget for the WHOLE redirect chain: every hop's fetch (and the final hop's
   // body-stream read, which the caller performs on the returned response) shares this
   // signal, so a multi-hop chain can't multiply the per-fetch budget. The elapsed
@@ -185,8 +252,24 @@ export async function fetchWithManualRedirects(rawUrl: string): Promise<
       return { ok: false, reason: 'timeout', message: 'Source fetch timed out.' };
     }
 
-    if (await classifyUnsafeSourceUrlResolved(currentUrl, { resolve })) {
+    const classification = await classifyUnsafeSourceUrlResolved(currentUrl, { resolve });
+    // The resolver refused a DoH pair it couldn't afford: abort BEFORE fetching so we
+    // never fetch a URL whose DNS we could not check. Checked before `classification`
+    // because a refused resolve fails open (null), so it must not fall through to fetch.
+    if (budget?.exhausted) {
+      return { ok: false, reason: 'timeout', message: 'Source verification subrequest budget exhausted.' };
+    }
+    if (classification) {
       return { ok: false, reason: 'unsafe-url', message: 'URL is not safe to fetch.' };
+    }
+
+    // Reserve this hop's source fetch. Never issue a fetch that would take the count
+    // past the budget (the batch-budget invariant).
+    if (budget) {
+      if (budget.remaining < SOURCE_FETCH_SUBREQUEST_COST) {
+        return { ok: false, reason: 'timeout', message: 'Source verification subrequest budget exhausted.' };
+      }
+      budget.remaining -= SOURCE_FETCH_SUBREQUEST_COST;
     }
 
     let response: Response;
@@ -211,7 +294,11 @@ export async function fetchWithManualRedirects(rawUrl: string): Promise<
       return { ok: true, response, finalUrl: currentUrl };
     }
 
-    if (await classifyUnsafeSourceUrlResolved(location, { resolve })) {
+    const redirectClassification = await classifyUnsafeSourceUrlResolved(location, { resolve });
+    if (budget?.exhausted) {
+      return { ok: false, reason: 'timeout', message: 'Source verification subrequest budget exhausted.' };
+    }
+    if (redirectClassification) {
       return { ok: false, reason: 'unsafe-url', message: 'Redirect target is not safe to fetch.' };
     }
 
@@ -332,12 +419,16 @@ export async function scrapeReadableSourceUrl(
   };
 }
 
-async function verifyOneSourceUnsafe(source: SourceVerifyRequest['sources'][number]): Promise<SourceVerifyResult> {
+async function verifyOneSourceUnsafe(
+  source: SourceVerifyRequest['sources'][number],
+  resolve: SourceHostResolver,
+  budget: SubrequestBudget,
+): Promise<SourceVerifyResult> {
   if (classifyUnsafeSourceUrl(source.url)) {
     return failure(source, 'unsafe-url', 'URL is not safe to fetch.');
   }
 
-  const fetched = await fetchWithManualRedirects(source.url);
+  const fetched = await fetchWithManualRedirects(source.url, { resolve, budget });
   if (!fetched.ok) {
     return failure(source, fetched.reason, fetched.message);
   }
@@ -390,9 +481,13 @@ async function verifyOneSourceUnsafe(source: SourceVerifyRequest['sources'][numb
   };
 }
 
-async function verifyOneSource(source: SourceVerifyRequest['sources'][number]): Promise<SourceVerifyResult> {
+async function verifyOneSource(
+  source: SourceVerifyRequest['sources'][number],
+  resolve: SourceHostResolver,
+  budget: SubrequestBudget,
+): Promise<SourceVerifyResult> {
   try {
-    return await verifyOneSourceUnsafe(source);
+    return await verifyOneSourceUnsafe(source, resolve, budget);
   } catch {
     return failure(source, 'unreachable', 'Source could not be verified.');
   }
@@ -405,13 +500,27 @@ export async function verifySourceUrls(request: SourceVerifyRequest): Promise<So
   // return a 'timeout' failure WITHOUT being fetched, yielding a partial result set
   // instead of a total failure or a stack of sequential per-source timeouts.
   const deadline = Date.now() + SOURCE_VERIFY_TOTAL_BUDGET_MS;
+  // Use one resolver for the whole batch so hosts repeated across
+  // sources cost a single DoH resolution. One mutable subrequest budget is threaded
+  // into every source's fetch chain so the batch cannot overrun Cloudflare's
+  // per-invocation subrequest cap.
+  const budget: SubrequestBudget = { remaining: SOURCE_VERIFY_SUBREQUEST_BUDGET, exhausted: false };
+  const resolve = createRequestHostResolver(budget);
 
   for (const source of request.sources) {
     if (Date.now() >= deadline) {
       results.push(failure(source, 'timeout', 'Source verification budget exceeded before this source was checked.'));
       continue;
     }
-    results.push(await verifyOneSource(source));
+    // A fresh source needs at least a DoH pair plus one source fetch. Once we can
+    // no longer afford that, every remaining source fails 'timeout' un-fetched — the
+    // same graceful partial-result degradation as the wall-clock deadline above,
+    // reusing the existing 'timeout' reason (no new wire-contract member).
+    if (budget.remaining < MIN_SOURCE_SUBREQUEST_COST) {
+      results.push(failure(source, 'timeout', 'Source verification subrequest budget exhausted before this source was checked.'));
+      continue;
+    }
+    results.push(await verifyOneSource(source, resolve, budget));
   }
 
   return { results };
