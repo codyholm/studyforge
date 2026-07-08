@@ -7,7 +7,7 @@ import {
   recordUsage,
 } from './rate-limit.js';
 import { strFromU8, unzipSync } from 'fflate';
-import { isKnownProviderId, resolveProviderRoute } from './providers.js';
+import { isKnownProviderId, resolveProviderRoute, type ProviderRoute } from './providers.js';
 import { VercelAITransport } from './transports/vercel-ai.js';
 import { FetchTransport } from './transports/fetch.js';
 import { PreNormalizationCourseSchemaSchema } from '../../../data/schema/course.schema.js';
@@ -711,6 +711,40 @@ function completionErrorPayload(
     requestId,
     failureKind: summary.failureKind,
   };
+}
+
+/**
+ * Emit the structured `completion_error` log for a failed /v1/complete request
+ * and return the bounded completion error summary used to build the client response.
+ * Shared by the pre-attempt provider-routing guard (the attempt-accounting contract) and the
+ * main upstream-failure catch so the two failure paths cannot drift in either the
+ * log shape or the classifier they feed into `completionErrorPayload`.
+ */
+function logCompletionError(options: {
+  error: unknown;
+  payload: ProxyCompletionRequest;
+  authType: AuthType;
+  requestId: string | undefined;
+  bodyChars: number;
+  durationMs: number;
+}): CompletionErrorSummary {
+  const summary = summarizeCompletionError(options.error);
+  console.error({
+    event: 'completion_error',
+    stage: inferStage(options.payload),
+    providerId: options.payload.providerId,
+    modelId: options.payload.modelId,
+    authType: options.authType,
+    requestId: options.requestId,
+    structured: Boolean(options.payload.structured),
+    stream: Boolean(options.payload.stream),
+    toolsRequested: options.payload.request.tools ?? [],
+    maxTokens: options.payload.request.maxTokens,
+    bodyChars: options.bodyChars,
+    durationMs: options.durationMs,
+    ...summary,
+  });
+  return summary;
 }
 
 async function timingSafeEqualText(left: string, right: string): Promise<boolean> {
@@ -1549,6 +1583,35 @@ export async function handleProxyRequest(request: Request, env: ProxyEnv): Promi
     }
   }
 
+  // the attempt-accounting contract (Decision 3: "only requests that reach transport.* upstream
+  // work count"): resolve provider routing BEFORE the attempt
+  // is charged. resolveProviderRoute is the sole local-throw surface between here and
+  // the first transport.* call — it throws with ZERO upstream work for a BYOK request
+  // without X-BYOK-Key or a proxy-auth provider whose env key is unset. Charging those
+  // would burn the caller's hourly attempt on a request that never left the Worker.
+  //
+  // This throw path mirrors beginAttempt's slot-leak guard below: the concurrency slot
+  // is already held, so we release it and return the SAME 500 + log the upstream catch
+  // emits for this error class (via logCompletionError/completionErrorPayload). It runs
+  // BEFORE beginAttempt, so NO attempt is recorded and — because the idempotency
+  // inProgress claim is written only after beginAttempt succeeds — NO idempotency entry
+  // is left behind. markOutcome/completeAttempt do NOT run (there is no attempt yet).
+  let providerRoute: ProviderRoute;
+  try {
+    providerRoute = resolveProviderRoute(payload.providerId, authType, byokKey, env);
+  } catch (error) {
+    leaveActiveRequestIfNeeded();
+    const summary = logCompletionError({
+      error,
+      payload,
+      authType,
+      requestId,
+      bodyChars: bodyText.length,
+      durationMs: Date.now() - completionStartedAt,
+    });
+    return json(500, completionErrorPayload(summary, Boolean(context.adminBypass), requestId));
+  }
+
   // throttle + record this attempt up front, before any upstream work,
   // so a failed-but-expensive attempt counts exactly like a successful one.
   // This is the single accounting timing for /v1/complete (streaming and
@@ -1603,7 +1666,8 @@ export async function handleProxyRequest(request: Request, env: ProxyEnv): Promi
   };
 
   try {
-    const providerRoute = resolveProviderRoute(payload.providerId, authType, byokKey, env);
+    // providerRoute was resolved before beginAttempt — routing failures
+    // are local and must not consume an attempt, so they are handled above.
     const transport = selectTransport(env);
     const transportReq = toTransportRequest(payload, providerRoute);
 
@@ -1756,21 +1820,13 @@ export async function handleProxyRequest(request: Request, env: ProxyEnv): Promi
     // No-op if the success path already marked it (post-success throw).
     markOutcome('failure');
 
-    const summary = summarizeCompletionError(error);
-    console.error({
-      event: 'completion_error',
-      stage: inferStage(payload),
-      providerId: payload.providerId,
-      modelId: payload.modelId,
+    const summary = logCompletionError({
+      error,
+      payload,
       authType,
       requestId,
-      structured: Boolean(payload.structured),
-      stream: Boolean(payload.stream),
-      toolsRequested: payload.request.tools ?? [],
-      maxTokens: payload.request.maxTokens,
       bodyChars: bodyText.length,
       durationMs: Date.now() - completionStartedAt,
-      ...summary,
     });
     return json(500, completionErrorPayload(summary, Boolean(context.adminBypass), requestId));
   } finally {

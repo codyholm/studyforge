@@ -15,6 +15,7 @@ import { AI_BUDGETS } from '../budgets.js';
 import { ERROR_MESSAGE_MAX_CHARS, TRUNCATION_SUFFIX } from '../redaction.js';
 import * as rateLimit from '../rate-limit.js';
 import * as dnsResolve from '../dns-resolve.js';
+import * as providers from '../providers.js';
 import type { ProxyCompletionRequest, ProxyEnv } from '../types.js';
 
 // A re-armable rendezvous used to deterministically park a completion inside
@@ -2669,6 +2670,135 @@ describe('handleProxyRequest', () => {
       );
       expect(attemptCalls).toHaveLength(1);
       expect(attemptCalls[0][0]).toMatchObject({ event: 'completion_attempt', outcome: 'success' });
+    });
+  });
+
+  // -----------------------------------------------------------------------
+  // Local routing failures are NOT charged (the attempt-accounting contract). resolveProviderRoute
+  // throws locally for BYOK-without-key and missing-env-key configs with ZERO upstream
+  // work, so per Decision 3 ("only requests that reach transport.* upstream work count",
+  // For routing failures, the attempt must not be recorded, the per-device concurrency
+  // slot must be released, and no completion_attempt outcome line is logged. The wire
+  // response (status + body) stays byte-identical to today's generic 500. Cases (a)-(c)
+  // are RED until the M2 reorder moves resolveProviderRoute ahead of beginAttempt; (d)
+  // is the GREEN wire-shape baseline captured from current behavior.
+  // -----------------------------------------------------------------------
+  describe('local routing failures are not charged (the attempt-accounting contract)', () => {
+    function completionAttemptCalls(logSpy: ReturnType<typeof vi.spyOn>) {
+      return logSpy.mock.calls.filter(([payload]: unknown[]) =>
+        typeof payload === 'object'
+        && payload !== null
+        && (payload as Record<string, unknown>).event === 'completion_attempt',
+      );
+    }
+
+    it('(a) does NOT record an attempt when BYOK routing throws (missing key)', async () => {
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+      const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+      vi.mocked(providers.resolveProviderRoute).mockImplementationOnce(() => {
+        throw new Error('BYOK auth requires X-BYOK-Key header.');
+      });
+
+      const res = await handleProxyRequest(createRequest(), defaultEnv);
+      expect(res.status).toBe(500);
+      // Zero upstream work reached — the attempt must NOT be recorded.
+      expect(rateLimit.checkAndRecordAttempt).not.toHaveBeenCalled();
+      // The concurrency slot acquired up front is released, not leaked.
+      expect(rateLimit.leaveActiveRequest).toHaveBeenCalledWith('test-device');
+      // No attempt exists → no completion_attempt outcome line.
+      expect(completionAttemptCalls(logSpy)).toHaveLength(0);
+    });
+
+    it('(b) does NOT record an attempt when the server env key is missing (authType=free)', async () => {
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+      const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+      vi.mocked(providers.resolveProviderRoute).mockImplementationOnce(() => {
+        throw new Error('Missing ANTHROPIC_KEY for proxy-authenticated requests.');
+      });
+
+      const req = createRequest({ headers: { 'X-Auth-Type': 'free', 'X-BYOK-Key': '' } });
+      const res = await handleProxyRequest(req, defaultEnv);
+      expect(res.status).toBe(500);
+      expect(rateLimit.checkAndRecordAttempt).not.toHaveBeenCalled();
+      expect(rateLimit.leaveActiveRequest).toHaveBeenCalledWith('test-device');
+      expect(completionAttemptCalls(logSpy)).toHaveLength(0);
+    });
+
+    it('(c) does NOT record an attempt when a STREAMING request fails routing', async () => {
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+      const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+      vi.mocked(providers.resolveProviderRoute).mockImplementationOnce(() => {
+        throw new Error('BYOK auth requires X-BYOK-Key header.');
+      });
+
+      const req = createRequest({
+        body: {
+          providerId: 'anthropic',
+          modelId: 'claude-sonnet',
+          request: { messages: [{ role: 'user', content: 'Hello' }] },
+          stream: true,
+        },
+      });
+      const res = await handleProxyRequest(req, defaultEnv);
+      expect(res.status).toBe(500);
+      expect(rateLimit.checkAndRecordAttempt).not.toHaveBeenCalled();
+      expect(rateLimit.leaveActiveRequest).toHaveBeenCalledWith('test-device');
+      expect(completionAttemptCalls(logSpy)).toHaveLength(0);
+    });
+
+    it('(d) returns the same 500 wire shape for both routing-failure families', async () => {
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+      vi.spyOn(console, 'log').mockImplementation(() => {});
+
+      // Family 1: BYOK missing key (user error).
+      vi.mocked(providers.resolveProviderRoute).mockImplementationOnce(() => {
+        throw new Error('BYOK auth requires X-BYOK-Key header.');
+      });
+      const byokRes = await handleProxyRequest(createRequest(), defaultEnv);
+      const byokBody = await byokRes.json();
+
+      // Family 2: missing server env key (operator misconfig).
+      vi.mocked(providers.resolveProviderRoute).mockImplementationOnce(() => {
+        throw new Error('Missing ANTHROPIC_KEY for proxy-authenticated requests.');
+      });
+      const envRes = await handleProxyRequest(
+        createRequest({ headers: { 'X-Auth-Type': 'free', 'X-BYOK-Key': '' } }),
+        defaultEnv,
+      );
+      const envBody = await envRes.json();
+
+      // Both families are indistinguishable on the wire and match today's generic 500.
+      expect(byokRes.status).toBe(500);
+      expect(envRes.status).toBe(500);
+      expect(byokBody).toEqual({ error: 'Proxy request failed', failureKind: 'unknown' });
+      expect(envBody).toEqual(byokBody);
+    });
+
+    it('(e) admin bypass + routing throw → detailed 500, no attempt, no slot release', async () => {
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+      const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+      vi.mocked(providers.resolveProviderRoute).mockImplementationOnce(() => {
+        throw new Error('BYOK auth requires X-BYOK-Key header.');
+      });
+
+      const req = createRequest({ headers: { 'X-Admin-Bypass': 'debug-secret' } });
+      const res = await handleProxyRequest(req, { ...defaultEnv, ADMIN_SECRET: 'debug-secret' });
+
+      // Admin bypass takes the detailed (adminBypass=true) completionErrorPayload variant.
+      expect(res.status).toBe(500);
+      const body = await res.json();
+      expect(body).toEqual({
+        error: 'BYOK auth requires X-BYOK-Key header.',
+        details: 'Error | BYOK auth requires X-BYOK-Key header.',
+        failureKind: 'unknown',
+      });
+      // Bypass never records an attempt (and never reaches beginAttempt anyway).
+      expect(rateLimit.checkAndRecordAttempt).not.toHaveBeenCalled();
+      // Bypass skips enterActiveRequest, so the slot release is a no-op — never called.
+      expect(rateLimit.enterActiveRequest).not.toHaveBeenCalled();
+      expect(rateLimit.leaveActiveRequest).not.toHaveBeenCalled();
+      // No attempt exists → no completion_attempt outcome line.
+      expect(completionAttemptCalls(logSpy)).toHaveLength(0);
     });
   });
 
