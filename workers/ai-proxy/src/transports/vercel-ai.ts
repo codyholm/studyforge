@@ -66,8 +66,18 @@ function compatStructuredOutputProviderOptions(
     return undefined;
   }
 
+  // Strict is REQUIRED for Synthetic's constrained decoder to actually
+  // enforce the JSON schema (session-6 probes, 2026-07-09: under non-strict
+  // the decoder treats the schema as a suggestion and known-type sections
+  // get routed through the permissive Unknown arm of the union; under strict
+  // the full 13k-char CourseSchema is accepted and structure is enforced).
+  // The earlier session-5 concern — "strict likely fails on optional fields"
+  // — turned out to be wrong; Synthetic's strict mode handles
+  // `.optional()`/`.passthrough()` fine. (OpenAI is the SDK whose strict mode
+  // cannot tolerate those — but we never hit OpenAI on this code path, only
+  // Synthetic.)
   return {
-    [providerId]: { strictJsonSchema: false },
+    [providerId]: { strictJsonSchema: true },
   };
 }
 
@@ -104,11 +114,13 @@ function getModel(
         name: providerId,
         baseURL: baseURL ?? 'https://api.synthetic.new/openai/v1',
         apiKey,
-        // Provider-family capability flag (not a model special-case): lets the
-        // compat SDK emit `response_format: {type:'json_schema', ...}` instead
-        // of the loose `json_object` mode whenever generateObject() supplies a
-        // schema. See compatStructuredOutputProviderOptions() for the paired
-        // non-strict providerOptions this depends on.
+        // Provider-family capability flag (not a model special-case): lets
+        // the compat SDK emit `response_format: {type:'json_schema', ...}`
+        // instead of the loose `json_object` mode whenever generateObject()
+        // supplies a schema. See compatStructuredOutputProviderOptions() for
+        // the paired strict providerOptions this depends on (strict is
+        // required for Synthetic's decoder to enforce structure —
+        // non-strict is only a suggestion).
         supportsStructuredOutputs: true,
         ...(providerId === 'synthetic'
           ? { transformRequestBody: transformSyntheticRequestBody }
@@ -522,10 +534,13 @@ export class VercelAITransport implements Transport {
     // One provider-agnostic generateObject() path for every provider. Native
     // SDKs (anthropic/google/openai) emit their own strict-by-default
     // structured output; the openai-compatible family (Synthetic today) emits
-    // non-strict `response_format: json_schema` via supportsStructuredOutputs
-    // (set in getModel()) + the paired providerOptions below. Repairable-but-
-    // near-valid model output (markdown fences, trailing commas) is retried
-    // through the shared JSON repair parser before the SDK gives up.
+    // STRICT `response_format: json_schema` via supportsStructuredOutputs (set
+    // in getModel()) + the paired providerOptions below — strict is what
+    // makes Synthetic's constrained decoder actually enforce the schema
+    // (session-6 probes, 2026-07-09; non-strict was only a suggestion).
+    // Repairable-but-near-valid model output (markdown fences, trailing
+    // commas) is retried through the shared JSON repair parser before the
+    // SDK gives up.
     const result = await generateObject({
       model,
       messages,

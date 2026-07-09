@@ -643,7 +643,14 @@ describe('VercelAITransport', () => {
       });
     });
 
-    it('passes non-strict json_schema providerOptions for compat-family providers only', async () => {
+    it('passes strict json_schema providerOptions for compat-family providers only (so Synthetic decoder hard-enforces the schema)', async () => {
+      // Session-6 (2026-07-09) probe: Synthetic ACCEPTS `strict: true` on the
+      // full 13k-char CourseSchema JSON schema, and under strict mode Synthetic's
+      // constrained decoder actually ENFORCES structure (the session-5
+      // assumption that "strict likely fails on optional fields" was wrong —
+      // non-strict is only a suggestion). OpenAI is the SDK whose strict mode
+      // does not tolerate `.optional()`/`.passthrough()`; we never hit that
+      // SDK on the compat path (Synthetic only).
       const { generateObject } = await import('ai');
       const { z } = await import('zod');
       const schema = z.object({ title: z.string() });
@@ -658,7 +665,7 @@ describe('VercelAITransport', () => {
 
       expect(generateObject).toHaveBeenCalledWith(
         expect.objectContaining({
-          providerOptions: { synthetic: { strictJsonSchema: false } },
+          providerOptions: { synthetic: { strictJsonSchema: true } },
         }),
       );
 

@@ -1,25 +1,26 @@
 import * as sharedCourseSchemaExports from '../../../data/schema/course.schema.js';
 
-type PreNormalizationCourseSchema =
-  typeof import('../../../data/schema/course.schema.js').PreNormalizationCourseSchemaSchema;
+type GenerationCourseSchema =
+  typeof import('../../../data/schema/course.schema.js').GenerationCourseSchemaSchema;
 
-type SharedCourseSchemaModule = {
-  PreNormalizationCourseSchemaSchema?: PreNormalizationCourseSchema;
+type CourseSchemaModuleShape = {
+  GenerationCourseSchemaSchema?: GenerationCourseSchema;
   default?: {
-    PreNormalizationCourseSchemaSchema?: PreNormalizationCourseSchema;
+    GenerationCourseSchemaSchema?: GenerationCourseSchema;
   };
 };
 
-const sharedCourseSchemaModule = sharedCourseSchemaExports as SharedCourseSchemaModule;
-// Vitest and the wrangler/esbuild bundle see the shared schema as a named export;
-// local tsx dev (root package is CommonJS, worker is ESM) wraps it under default.
-// Mirror budgets.ts/llm-json.ts so the single shared schema works across all three.
-const resolvedPreNormalizationCourseSchemaSchema =
-  sharedCourseSchemaModule.PreNormalizationCourseSchemaSchema ??
-  sharedCourseSchemaModule.default?.PreNormalizationCourseSchemaSchema;
+// Vitest and the wrangler/esbuild bundle see the shared schema as a named
+// export; local tsx dev (root package is CommonJS, worker is ESM) wraps it
+// under default. Mirror budgets.ts/llm-json.ts so the single shared schema
+// works across all three.
+const sharedCourseSchemaModule = sharedCourseSchemaExports as CourseSchemaModuleShape;
 
-if (!resolvedPreNormalizationCourseSchemaSchema) {
-  throw new Error('Unable to load shared PreNormalizationCourseSchemaSchema.');
+const resolvedGenerationCourseSchemaSchema =
+  sharedCourseSchemaModule.GenerationCourseSchemaSchema ??
+  sharedCourseSchemaModule.default?.GenerationCourseSchemaSchema;
+
+if (!resolvedGenerationCourseSchemaSchema) {
+  throw new Error('Unable to load shared GenerationCourseSchemaSchema.');
 }
-
-export const PreNormalizationCourseSchemaSchema = resolvedPreNormalizationCourseSchemaSchema;
+export const GenerationCourseSchemaSchema = resolvedGenerationCourseSchemaSchema;

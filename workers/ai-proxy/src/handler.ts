@@ -10,7 +10,7 @@ import { strFromU8, unzipSync } from 'fflate';
 import { isKnownProviderId, resolveProviderRoute, type ProviderRoute } from './providers.js';
 import { VercelAITransport } from './transports/vercel-ai.js';
 import { FetchTransport } from './transports/fetch.js';
-import { PreNormalizationCourseSchemaSchema } from './course-schema.js';
+import { GenerationCourseSchemaSchema } from './course-schema.js';
 import type { Transport, TransportRequest, TransportResult } from './transports/types.js';
 import type {
   AuthType,
@@ -1678,8 +1678,13 @@ export async function handleProxyRequest(request: Request, env: ProxyEnv): Promi
     >;
 
     if (payload.structured && transport.generateStructured) {
-      // Structured output — use generateObject() via transport
-      const result = await transport.generateStructured(transportReq, PreNormalizationCourseSchemaSchema);
+      // Structured output — use generateObject() via transport. The
+      // generation-time schema variant is deliberately stricter than the
+      // saved-course schema: sections must be KNOWN types only (no
+      // UnknownSectionSchema arm) and meta.estimatedHours self-heals via
+      // `.catch(1)` — the worker MUST match the schema the mobile generate
+      // stage re-validates against (see lib/ai/stages/generate.ts).
+      const result = await transport.generateStructured(transportReq, GenerationCourseSchemaSchema);
       responseMetadata = result;
       responsePayload = {
         content: result.content,

@@ -255,6 +255,38 @@ const TabSchema = z.object({
   sections: z.array(SectionSchema).min(1),
 });
 
+// Generation-time variant of TabSchema: sections must be KNOWN types only.
+// The unknown-section tolerance exists for reading forward-compatible SAVED
+// content and must stay there; generated courses must use known
+// section types because the decoder-enforced `response_format: json_schema`
+// path can't represent the Zod refine that excludes known types from the
+// unknown arm of `z.union([Known, Unknown])` — leaving both arms in the
+// generation schema lets a known type (e.g. `overview`) be routed through the
+// permissive Unknown branch, then rejected by Zod with the unhelpful
+// "must match its schema shape" message instead of decoder-enforced structure.
+const GenerationTabSchema = z.object({
+  id: nonEmptyString,
+  label: nonEmptyString,
+  icon: nonEmptyString,
+  sections: z.array(KnownSectionSchema).min(1),
+});
+
+// Generation-time variant of CourseMetaSchema: `estimatedHours` becomes
+// self-healing. Synthetic's constrained decoder does not enforce numeric
+// ranges (probe-proven: models consistently emit `0` against
+// `exclusiveMinimum: 0`), which then fails `.positive()`. `.catch(1)`
+// fires on any inner-validation failure and materializes a valid value
+// instead of failing the whole generation; the JSON Schema the SDK emits
+// to the model keeps the inner constraint (`{type:'number',
+// exclusiveMinimum:0}`) — a `default: 1` if the converter surfaces one
+// is harmless. If a future SDK version fails to traverse `.catch()` and
+// strips the inner constraint entirely, fall back to clamping
+// `meta.estimatedHours <= 0 → 1` inside the transport's
+// `experimental_repairText` parse path.
+const GenerationCourseMetaSchema = CourseMetaSchema.extend({
+  estimatedHours: z.number().positive().catch(1).optional(),
+});
+
 const QuizQuestionSchema = z.object({
   id: nonEmptyString.optional(),
   question: nonEmptyString,
@@ -310,5 +342,23 @@ export const CourseSchemaSchema = z.object({
 });
 
 export const PreNormalizationCourseSchemaSchema = CourseSchemaSchema.extend({
+  sources: z.unknown().optional(),
+});
+
+// Generation-time schema variant. Used on the proxy and the mobile generate
+// stage — they MUST agree (mobile re-validates worker output). Intentionally
+// stricter than CourseSchemaSchema/PreNormalizationCourseSchemaSchema:
+//   - `tabs[].sections` only accepts KNOWN section types (no UnknownSectionSchema
+//     arm) so the constrained decoder can hard-enforce structure. The unknown-
+//     section tolerance remains in CourseSchemaSchema for reading forward-
+//     compatible saved content.
+//   - `meta.estimatedHours` is wrapped in `.catch(1)` because Synthetic's
+//     decoder doesn't enforce numeric ranges — see GenerationCourseMetaSchema.
+//   - `sources` is `unknown().optional()` (same as PreNormalization) because
+//     the proxy emits sources on a separate code path and we don't want the
+//     generation schema to second-guess that ordering.
+export const GenerationCourseSchemaSchema = CourseSchemaSchema.extend({
+  meta: GenerationCourseMetaSchema,
+  tabs: z.array(GenerationTabSchema).min(1),
   sources: z.unknown().optional(),
 });
