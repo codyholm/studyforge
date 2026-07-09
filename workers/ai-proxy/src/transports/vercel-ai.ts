@@ -24,7 +24,6 @@ import type {
   WebSearchResult,
 } from '../search/types.js';
 import { WebSearchError } from '../search/types.js';
-import { StructuredResponseParseError } from './errors.js';
 import type {
   Transport,
   TransportRequest,
@@ -39,7 +38,10 @@ const AI_SDK_CALL_TIMEOUT_MS = AI_BUDGETS.requestTimeoutMs;
 // Keep that guard aligned with the app/proxy request budget instead of a
 // short web-search-specific timeout.
 const SYNTHETIC_SEARCH_TIMEOUT_MS = AI_BUDGETS.requestTimeoutMs;
-const SYNTHETIC_STRUCTURED_SIZE_BUDGET = [
+// Applied uniformly to every provider's structured-generation call (not just
+// Synthetic) — the cause is worker-level latency/CPU limits (524s/upstream
+// read window, Worker CPU kill), not a Synthetic-specific quirk.
+const STRUCTURED_SIZE_BUDGET = [
   '',
   '## Production Size Budget',
   'This generation runs through a latency-limited production proxy. This budget overrides any earlier full-course quiz target, flashcard estimate, or 200+ word section target.',
@@ -49,6 +51,25 @@ const SYNTHETIC_STRUCTURED_SIZE_BUDGET = [
   '- Keep section content concise and substantive. Prefer compact reference cards, tables, glossaries, and code labs over long prose.',
   '- Return one complete, valid CourseSchema JSON object. Do not truncate.',
 ].join('\n');
+
+// Native-SDK providers (own first-party SDK packages, not the openai-compatible
+// generic client) don't read a `providerOptions[providerId].strictJsonSchema`
+// key and must not receive one — unknown provider-options keys risk SDK
+// validation errors. Only the openai-compatible family (Synthetic today, any
+// future compat provider) consumes `strictJsonSchema`.
+const NATIVE_SDK_PROVIDERS = new Set(['anthropic', 'google', 'openai']);
+
+function compatStructuredOutputProviderOptions(
+  providerId: string,
+): Record<string, { strictJsonSchema: boolean }> | undefined {
+  if (NATIVE_SDK_PROVIDERS.has(providerId)) {
+    return undefined;
+  }
+
+  return {
+    [providerId]: { strictJsonSchema: false },
+  };
+}
 
 function transformSyntheticRequestBody(body: Record<string, unknown>): Record<string, unknown> {
   const transformed = { ...body };
@@ -83,6 +104,12 @@ function getModel(
         name: providerId,
         baseURL: baseURL ?? 'https://api.synthetic.new/openai/v1',
         apiKey,
+        // Provider-family capability flag (not a model special-case): lets the
+        // compat SDK emit `response_format: {type:'json_schema', ...}` instead
+        // of the loose `json_object` mode whenever generateObject() supplies a
+        // schema. See compatStructuredOutputProviderOptions() for the paired
+        // non-strict providerOptions this depends on.
+        supportsStructuredOutputs: true,
         ...(providerId === 'synthetic'
           ? { transformRequestBody: transformSyntheticRequestBody }
           : {}),
@@ -486,55 +513,19 @@ export class VercelAITransport implements Transport {
     // Web search tools are incompatible with generateObject(). Structured
     // output is used for generation, not research, so no tools here.
     const model = getModel(request.providerId, request.apiKey, request.modelId, request.baseURL);
-    const messages = buildMessages(request);
+    const messages = appendToLastUserMessage(
+      buildMessages(request),
+      STRUCTURED_SIZE_BUDGET,
+      '\n',
+    );
 
-    if (request.providerId === 'synthetic') {
-      // Synthetic supports OpenAI-compatible JSON object mode, but the full
-      // CourseSchema generation can exceed the upstream read window when the
-      // model follows the default full-course size targets. Keep the SDK path,
-      // cap the output shape, and validate before counting the Worker call as
-      // successful.
-      const result = await generateText({
-        model,
-        messages: appendToLastUserMessage(messages, SYNTHETIC_STRUCTURED_SIZE_BUDGET, '\n'),
-        maxOutputTokens: request.maxTokens,
-        temperature: request.temperature,
-        maxRetries: AI_SDK_MAX_RETRIES,
-        timeout: { totalMs: AI_SDK_CALL_TIMEOUT_MS },
-        providerOptions: syntheticJsonModeProviderOptions(request.providerId),
-      });
-
-      // Kimi occasionally wraps JSON-object-mode output in markdown fences or
-      // leaves trailing commas. Reuse the shared repair parser (the same module
-      // the non-structured fallback path uses) instead of a plain JSON.parse so
-      // a repairable-but-near-valid response still succeeds. The raw model text
-      // is never embedded in the error — the fixed StructuredResponseParseError
-      // message preserves the redaction contract.
-      const parsed = parseLlmJsonObject(result.text);
-      if (!parsed.ok) {
-        throw new StructuredResponseParseError(
-          'Synthetic structured generation returned invalid JSON',
-          { cause: parsed.error },
-        );
-      }
-      const validated = schema.parse(parsed.value);
-
-      return {
-        // Return the schema-validated object as canonical JSON. The mobile
-        // ProxyAdapter re-parses this content with a plain JSON.parse, so raw
-        // fenced or trailing-comma text would fail downstream even after a
-        // successful repair here. Serializing the validated object (not the raw
-        // parsed value) mirrors the non-Synthetic branch's invariant that
-        // content is always the schema-validated object.
-        content: JSON.stringify(validated),
-        usage: mapUsage(result.totalUsage),
-        finishReason: result.finishReason,
-        sources: extractSources(result.sources),
-        stepCount: countSteps(result),
-        toolCallCount: countToolCalls(result),
-      };
-    }
-
+    // One provider-agnostic generateObject() path for every provider. Native
+    // SDKs (anthropic/google/openai) emit their own strict-by-default
+    // structured output; the openai-compatible family (Synthetic today) emits
+    // non-strict `response_format: json_schema` via supportsStructuredOutputs
+    // (set in getModel()) + the paired providerOptions below. Repairable-but-
+    // near-valid model output (markdown fences, trailing commas) is retried
+    // through the shared JSON repair parser before the SDK gives up.
     const result = await generateObject({
       model,
       messages,
@@ -543,6 +534,11 @@ export class VercelAITransport implements Transport {
       temperature: request.temperature,
       maxRetries: AI_SDK_MAX_RETRIES,
       timeout: { totalMs: AI_SDK_CALL_TIMEOUT_MS },
+      providerOptions: compatStructuredOutputProviderOptions(request.providerId),
+      experimental_repairText: async ({ text }) => {
+        const repaired = parseLlmJsonObject(text);
+        return repaired.ok ? JSON.stringify(repaired.value) : null;
+      },
     });
 
     return {

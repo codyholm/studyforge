@@ -7,7 +7,7 @@
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { AI_BUDGETS } from '../budgets.js';
-import { StructuredResponseParseError, UpstreamHttpError } from '../transports/errors.js';
+import { UpstreamHttpError } from '../transports/errors.js';
 import type { TransportRequest } from '../transports/types.js';
 import {
   SYNTHETIC_SEARCH_MAX_QUERY_CHARS,
@@ -582,22 +582,12 @@ describe('VercelAITransport', () => {
       );
     });
 
-    it('keeps Synthetic structured output on the SDK JSON-mode path and maps completion tokens', async () => {
-      const { createOpenAICompatible } = await import('@ai-sdk/openai-compatible');
-      const { generateObject, generateText, streamText } = await import('ai');
+    it('routes Synthetic structured output through the unified generateObject path (generateText NOT called)', async () => {
+      const { generateObject, generateText } = await import('ai');
       const { z } = await import('zod');
       const schema = z.object({ title: z.string() });
 
-      (generateText as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
-        text: '{"title":"test"}',
-        totalUsage: { inputTokens: 15, outputTokens: 25 },
-        finishReason: 'stop',
-        toolCalls: [],
-        steps: [{ toolCalls: [] }],
-        sources: [],
-      });
-
-      const result = await transport.generateStructured!(
+      await transport.generateStructured!(
         createRequest({
           providerId: 'synthetic',
           modelId: 'hf:moonshotai/Kimi-K2.6',
@@ -606,26 +596,30 @@ describe('VercelAITransport', () => {
         schema,
       );
 
-      expect(result.content).toBe('{"title":"test"}');
-      expect(generateObject).not.toHaveBeenCalled();
-      expect(streamText).not.toHaveBeenCalled();
-      expect(generateText).toHaveBeenCalledWith(
+      expect(generateText).not.toHaveBeenCalled();
+      expect(generateObject).toHaveBeenCalledWith(
         expect.objectContaining({
+          schema,
           maxOutputTokens: AI_BUDGETS.generationMaxTokens,
           maxRetries: 0,
           timeout: { totalMs: AI_BUDGETS.requestTimeoutMs },
-          providerOptions: {
-            synthetic: {
-              response_format: { type: 'json_object' },
-            },
-          },
         }),
       );
-      const callArgs = (generateText as ReturnType<typeof vi.fn>).mock.calls[0][0] as {
-        messages: Array<{ role: string; content: string }>;
-      };
-      expect(callArgs.messages.at(-1)?.content).toContain('## Production Size Budget');
-      expect(callArgs.messages.at(-1)?.content).toContain('Generate 10 to 12 quiz questions total');
+    });
+
+    it('enables supportsStructuredOutputs on the OpenAI-compatible model and keeps the max_tokens transform', async () => {
+      const { createOpenAICompatible } = await import('@ai-sdk/openai-compatible');
+      const { z } = await import('zod');
+      const schema = z.object({ title: z.string() });
+
+      await transport.generateStructured!(
+        createRequest({
+          providerId: 'synthetic',
+          modelId: 'hf:moonshotai/Kimi-K2.6',
+          maxTokens: AI_BUDGETS.generationMaxTokens,
+        }),
+        schema,
+      );
 
       const compatibleOptions = (createOpenAICompatible as ReturnType<typeof vi.fn>)
         .mock.calls[0][0] as {
@@ -633,166 +627,107 @@ describe('VercelAITransport', () => {
           transformRequestBody?: (body: Record<string, unknown>) => Record<string, unknown>;
         };
 
-      expect(compatibleOptions.supportsStructuredOutputs).toBeUndefined();
+      expect(compatibleOptions.supportsStructuredOutputs).toBe(true);
       expect(compatibleOptions.transformRequestBody).toEqual(expect.any(Function));
 
       const transformed = compatibleOptions.transformRequestBody?.({
         model: 'hf:moonshotai/Kimi-K2.6',
         max_tokens: AI_BUDGETS.generationMaxTokens,
-        response_format: { type: 'json_object' },
+        response_format: { type: 'json_schema' },
       });
 
       expect(transformed).toEqual({
         model: 'hf:moonshotai/Kimi-K2.6',
         max_completion_tokens: AI_BUDGETS.generationMaxTokens,
-        response_format: { type: 'json_object' },
+        response_format: { type: 'json_schema' },
       });
     });
 
-    it('returns the schema-validated object (defaults applied) as structured content', async () => {
-      const { generateText } = await import('ai');
+    it('passes non-strict json_schema providerOptions for compat-family providers only', async () => {
+      const { generateObject } = await import('ai');
       const { z } = await import('zod');
-      // The schema adds a field via .default() that the raw model output omits.
-      // Proves content is the schema-validated object, not the raw parsed value,
-      // matching the non-Synthetic branch's invariant.
-      const schema = z.object({
-        title: z.string(),
-        level: z.string().default('beginner'),
-      });
+      const schema = z.object({ title: z.string() });
 
-      (generateText as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
-        text: '{"title":"test"}',
-        totalUsage: { inputTokens: 15, outputTokens: 25 },
-        finishReason: 'stop',
-        toolCalls: [],
-        steps: [{ toolCalls: [] }],
-        sources: [],
-      });
-
-      const result = await transport.generateStructured!(
+      await transport.generateStructured!(
         createRequest({
           providerId: 'synthetic',
           modelId: 'hf:moonshotai/Kimi-K2.6',
-          maxTokens: AI_BUDGETS.generationMaxTokens,
         }),
         schema,
       );
 
-      expect(JSON.parse(result.content)).toEqual({ title: 'test', level: 'beginner' });
+      expect(generateObject).toHaveBeenCalledWith(
+        expect.objectContaining({
+          providerOptions: { synthetic: { strictJsonSchema: false } },
+        }),
+      );
+
+      (generateObject as ReturnType<typeof vi.fn>).mockClear();
+
+      await transport.generateStructured!(
+        createRequest({ providerId: 'anthropic', modelId: 'claude-sonnet' }),
+        schema,
+      );
+
+      const anthropicCallArgs = (generateObject as ReturnType<typeof vi.fn>).mock.calls[0][0] as {
+        providerOptions?: unknown;
+      };
+      expect(anthropicCallArgs.providerOptions).toBeUndefined();
     });
 
-    it('repairs a markdown-fenced Synthetic JSON response and returns canonical JSON', async () => {
-      const { generateText } = await import('ai');
+    it('appends the structured size budget to the last user message for every provider (uniform, not Synthetic-only)', async () => {
+      const { generateObject } = await import('ai');
       const { z } = await import('zod');
       const schema = z.object({ title: z.string() });
 
-      (generateText as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
-        text: '```json\n{"title":"test"}\n```',
-        totalUsage: { inputTokens: 15, outputTokens: 25 },
-        finishReason: 'stop',
-        toolCalls: [],
-        steps: [{ toolCalls: [] }],
-        sources: [],
-      });
-
-      const result = await transport.generateStructured!(
+      await transport.generateStructured!(
         createRequest({
           providerId: 'synthetic',
           modelId: 'hf:moonshotai/Kimi-K2.6',
-          maxTokens: AI_BUDGETS.generationMaxTokens,
         }),
         schema,
       );
 
-      // Repaired-then-valid is a success, and the returned content is the
-      // canonical re-serialized object (mobile re-parses it with JSON.parse).
-      expect(result.content).toBe('{"title":"test"}');
-    });
+      const syntheticCallArgs = (generateObject as ReturnType<typeof vi.fn>).mock.calls[0][0] as {
+        messages: Array<{ role: string; content: string }>;
+      };
+      expect(syntheticCallArgs.messages.at(-1)?.content).toContain('## Production Size Budget');
+      expect(syntheticCallArgs.messages.at(-1)?.content).toContain('Generate 10 to 12 quiz questions total');
 
-    it('repairs a trailing-comma Synthetic JSON response', async () => {
-      const { generateText } = await import('ai');
-      const { z } = await import('zod');
-      const schema = z.object({ title: z.string() });
+      (generateObject as ReturnType<typeof vi.fn>).mockClear();
 
-      (generateText as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
-        text: '{"title":"test",}',
-        totalUsage: { inputTokens: 15, outputTokens: 25 },
-        finishReason: 'stop',
-        toolCalls: [],
-        steps: [{ toolCalls: [] }],
-        sources: [],
-      });
-
-      const result = await transport.generateStructured!(
-        createRequest({
-          providerId: 'synthetic',
-          modelId: 'hf:moonshotai/Kimi-K2.6',
-          maxTokens: AI_BUDGETS.generationMaxTokens,
-        }),
+      await transport.generateStructured!(
+        createRequest({ providerId: 'anthropic', modelId: 'claude-sonnet' }),
         schema,
       );
 
-      expect(result.content).toBe('{"title":"test"}');
+      const anthropicCallArgs = (generateObject as ReturnType<typeof vi.fn>).mock.calls[0][0] as {
+        messages: Array<{ role: string; content: string }>;
+      };
+      expect(anthropicCallArgs.messages.at(-1)?.content).toContain('## Production Size Budget');
     });
 
-    it('throws a fixed-message StructuredResponseParseError for unrepairable Synthetic output', async () => {
-      const { generateText } = await import('ai');
+    it('provides experimental_repairText that repairs fenced/trailing-comma JSON and returns null for unparseable prose', async () => {
+      const { generateObject } = await import('ai');
       const { z } = await import('zod');
       const schema = z.object({ title: z.string() });
 
-      (generateText as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
-        text: 'the model refused and wrote prose instead of any JSON',
-        totalUsage: { inputTokens: 15, outputTokens: 25 },
-        finishReason: 'stop',
-        toolCalls: [],
-        steps: [{ toolCalls: [] }],
-        sources: [],
-      });
+      await transport.generateStructured!(createRequest(), schema);
 
-      const error = await transport
-        .generateStructured!(
-          createRequest({
-            providerId: 'synthetic',
-            modelId: 'hf:moonshotai/Kimi-K2.6',
-            maxTokens: AI_BUDGETS.generationMaxTokens,
-          }),
-          schema,
-        )
-        .catch((e: unknown) => e);
+      const callArgs = (generateObject as ReturnType<typeof vi.fn>).mock.calls[0][0] as {
+        experimental_repairText?: (options: { text: string }) => Promise<string | null>;
+      };
+      expect(callArgs.experimental_repairText).toEqual(expect.any(Function));
 
-      expect(error).toBeInstanceOf(StructuredResponseParseError);
-      expect((error as Error).message).toBe(
-        'Synthetic structured generation returned invalid JSON',
+      const repair = callArgs.experimental_repairText!;
+
+      await expect(repair({ text: '```json\n{"title":"t"}\n```' })).resolves.toBe(
+        '{"title":"t"}',
       );
-    });
-
-    it('propagates a ZodError (not a parse error) when a repaired Synthetic response is schema-invalid', async () => {
-      const { generateText } = await import('ai');
-      const { z } = await import('zod');
-      const schema = z.object({ title: z.string() });
-
-      (generateText as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
-        text: '```json\n{"title":123}\n```',
-        totalUsage: { inputTokens: 15, outputTokens: 25 },
-        finishReason: 'stop',
-        toolCalls: [],
-        steps: [{ toolCalls: [] }],
-        sources: [],
-      });
-
-      const error = await transport
-        .generateStructured!(
-          createRequest({
-            providerId: 'synthetic',
-            modelId: 'hf:moonshotai/Kimi-K2.6',
-            maxTokens: AI_BUDGETS.generationMaxTokens,
-          }),
-          schema,
-        )
-        .catch((e: unknown) => e);
-
-      expect(error).toBeInstanceOf(z.ZodError);
-      expect(error).not.toBeInstanceOf(StructuredResponseParseError);
+      await expect(repair({ text: '{"title":"t",}' })).resolves.toBe('{"title":"t"}');
+      await expect(
+        repair({ text: 'the model refused and wrote prose instead of any JSON' }),
+      ).resolves.toBeNull();
     });
 
     it('uses generateObject for non-Synthetic structured output', async () => {
