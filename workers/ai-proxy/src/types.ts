@@ -7,13 +7,39 @@ export interface KVNamespace {
   delete(key: string): Promise<void>;
 }
 
+/** Minimal ExecutionContext interface matching the Cloudflare Workers runtime. */
+export interface ExecutionContext {
+  waitUntil(promise: Promise<unknown>): void;
+  passThroughOnException(): void;
+}
+
 export interface ProxyMessage {
   role: 'system' | 'user' | 'assistant' | 'tool';
   content: string;
 }
 
+export type KnownStage = 'research' | 'analysis' | 'generation' | 'quizGeneration';
+
+// Compile-time-bound to KnownStage: this Record type has exactly KnownStage's
+// members as keys, so adding/removing a stage from KnownStage without updating
+// this literal fails tsc (missing- or excess-property error) rather than
+// silently drifting. See KNOWN_PROVIDER_IDS in providers.ts for the sibling
+// idiom (providerId allowlist), which binds the same way in the other direction.
+const STAGE_MEMBERSHIP: Record<KnownStage, true> = {
+  research: true,
+  analysis: true,
+  generation: true,
+  quizGeneration: true,
+};
+
+export const KNOWN_STAGES = Object.keys(STAGE_MEMBERSHIP) as KnownStage[];
+
+export function isKnownStage(value: unknown): value is KnownStage {
+  return typeof value === 'string' && (KNOWN_STAGES as string[]).includes(value);
+}
+
 export interface ProxyCompletionRequest {
-  stage?: 'research' | 'analysis' | 'generation' | 'quizGeneration';
+  stage?: KnownStage;
   providerId: string;
   modelId: string;
   request: {
@@ -109,5 +135,8 @@ export interface ProxyEnv {
   TRANSPORT_OVERRIDE?: string;
   APP_SECRET?: string;
   ADMIN_SECRET?: string;
+  // Same DSN as the mobile app's EXPO_PUBLIC_SENTRY_DSN. Set out-of-band via
+  // `wrangler secret put SENTRY_DSN`. When unset, Sentry emission is a no-op.
+  SENTRY_DSN?: string;
   RATE_LIMIT?: KVNamespace;
 }

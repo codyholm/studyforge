@@ -12,8 +12,10 @@ import { VercelAITransport } from './transports/vercel-ai.js';
 import { FetchTransport } from './transports/fetch.js';
 import { GenerationCourseSchemaSchema } from './course-schema.js';
 import type { Transport, TransportRequest, TransportResult } from './transports/types.js';
+import { isKnownStage } from './types.js';
 import type {
   AuthType,
+  ExecutionContext,
   ProxyCompletionRequest,
   ProxyCompletionResponse,
   ProxyEnv,
@@ -26,6 +28,7 @@ import { concatChunks, readBoundedStream } from './bounded-reader.js';
 import { scrapeReadableSourceUrl, verifySourceUrls } from './source-utils.js';
 import { HEADER_VALUE_MAX_CHARS, boundErrorMessage, sanitizeJsonSnippet } from './redaction.js';
 import { classifyCompletionFailure, type FailureKind } from './completion-failure.js';
+import { captureCompletionError } from './sentry.js';
 
 interface IdempotencyEntry {
   hash: string;
@@ -268,7 +271,11 @@ function toTransportRequest(
 }
 
 function inferStage(payload: ProxyCompletionRequest): ProxyCompletionRequest['stage'] | 'unknown' {
-  if (payload.stage) return payload.stage;
+  // payload.stage is client-supplied; normalizePayload() does not validate it,
+  // so the compile-time KnownStage type is not a runtime guarantee. A malformed
+  // or hostile value must fall through to inference/'unknown' rather than ride
+  // uncapped into the Sentry event message and grouping key.
+  if (payload.stage && isKnownStage(payload.stage)) return payload.stage;
   if (payload.structured) return 'generation';
   if (payload.request.tools?.includes('web_search')) return 'research';
 
@@ -483,7 +490,7 @@ function logSourceScrapeRejection(options: {
   });
 }
 
-interface CompletionErrorSummary {
+export interface CompletionErrorSummary {
   failureKind: FailureKind;
   errorName: string;
   errorMessage: string;
@@ -727,11 +734,14 @@ function logCompletionError(options: {
   requestId: string | undefined;
   bodyChars: number;
   durationMs: number;
+  env: ProxyEnv;
+  ctx?: ExecutionContext;
 }): CompletionErrorSummary {
   const summary = summarizeCompletionError(options.error);
+  const stage = inferStage(options.payload) ?? 'unknown';
   console.error({
     event: 'completion_error',
-    stage: inferStage(options.payload),
+    stage,
     providerId: options.payload.providerId,
     modelId: options.payload.modelId,
     authType: options.authType,
@@ -743,6 +753,19 @@ function logCompletionError(options: {
     bodyChars: options.bodyChars,
     durationMs: options.durationMs,
     ...summary,
+  });
+  // Deliver the same bounded/redacted summary to Sentry, joined to the log line
+  // and the client payload by requestId. No-op when SENTRY_DSN is unset.
+  captureCompletionError({
+    env: options.env,
+    ctx: options.ctx,
+    summary,
+    meta: {
+      requestId: options.requestId,
+      stage,
+      providerId: options.payload.providerId,
+      modelId: options.payload.modelId,
+    },
   });
   return summary;
 }
@@ -1378,7 +1401,11 @@ async function handleParse(request: Request): Promise<Response> {
   }
 }
 
-export async function handleProxyRequest(request: Request, env: ProxyEnv): Promise<Response> {
+export async function handleProxyRequest(
+  request: Request,
+  env: ProxyEnv,
+  ctx?: ExecutionContext,
+): Promise<Response> {
   const completionStartedAt = Date.now();
   const url = new URL(request.url);
 
@@ -1608,6 +1635,8 @@ export async function handleProxyRequest(request: Request, env: ProxyEnv): Promi
       requestId,
       bodyChars: bodyText.length,
       durationMs: Date.now() - completionStartedAt,
+      env,
+      ctx,
     });
     return json(500, completionErrorPayload(summary, Boolean(context.adminBypass), requestId));
   }
@@ -1832,6 +1861,8 @@ export async function handleProxyRequest(request: Request, env: ProxyEnv): Promi
       requestId,
       bodyChars: bodyText.length,
       durationMs: Date.now() - completionStartedAt,
+      env,
+      ctx,
     });
     return json(500, completionErrorPayload(summary, Boolean(context.adminBypass), requestId));
   } finally {

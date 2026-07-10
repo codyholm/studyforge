@@ -1,8 +1,8 @@
 import { handleProxyRequest } from './handler.js';
-import type { ProxyEnv } from './types.js';
+import type { ExecutionContext, ProxyEnv } from './types.js';
 
 export default {
-  async fetch(request: Request, env: ProxyEnv) {
-    return handleProxyRequest(request, env);
+  async fetch(request: Request, env: ProxyEnv, ctx: ExecutionContext) {
+    return handleProxyRequest(request, env, ctx);
   },
 };

@@ -149,6 +149,27 @@ vi.mock('../transports/vercel-ai.js', () => ({
         throw error;
       }
 
+      if (request.modelId === 'throw-hostile-upstream-in-bound') {
+        // Same threat model as `throw-hostile-upstream`, but the sentinel secret
+        // sits well WITHIN the 300-char `errorMessage` bound instead of past it —
+        // the exact gap `throw-hostile-upstream` cannot exercise, since truncation
+        // there hides the secret by accident (it's placed past the cutoff) rather
+        // than by any actual redaction. All classification fields are populated so
+        // a Sentry-emission test can assert the full allowlisted key set is sent.
+        const secret = 'sk-live-IN-BOUND-SECRET-doNotLog-9f8e7d6c5b4a';
+        const error = new Error(`Upstream provider error: ${secret}`);
+        error.name = 'AI_APICallError';
+        Object.assign(error, {
+          statusCode: 500,
+          code: 'invalid_request',
+          type: 'invalid_request_error',
+          isRetryable: false,
+          url: 'https://api.synthetic.new/openai/v1/chat/completions',
+          responseBody: JSON.stringify({ error: 'boom' }),
+        });
+        throw error;
+      }
+
       if (request.modelId === 'throw-retry-error') {
         const lastError = new Error('final attempt failed');
         lastError.name = 'AI_APICallError';
@@ -2415,6 +2436,209 @@ describe('handleProxyRequest', () => {
 
       const body = await res.json() as Record<string, unknown>;
       expect(body.content).toBe('fetch response');
+    });
+
+    describe('Sentry emission', () => {
+      it('emits a Sentry envelope carrying requestId and failureKind when SENTRY_DSN is set', async () => {
+        const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+        const fetchSpy = vi
+          .spyOn(globalThis, 'fetch')
+          .mockResolvedValue(new Response(null, { status: 200 }));
+        const req = createRequest({
+          headers: { 'X-Request-ID': 'req-sentry-1' },
+          body: {
+            providerId: 'anthropic',
+            modelId: 'throw-structured',
+            request: { messages: [{ role: 'user', content: 'Generate secret prompt' }], maxTokens: 1000 },
+            structured: true,
+          },
+        });
+
+        const res = await handleProxyRequest(req, {
+          ...defaultEnv,
+          SENTRY_DSN: 'https://pub@o1.ingest.sentry.io/9',
+        });
+        expect(res.status).toBe(500);
+
+        // The client response body is byte-identical to the no-DSN masked failure.
+        const body = await res.json() as Record<string, unknown>;
+        expect(body).toEqual({
+          error: 'Proxy request failed',
+          requestId: 'req-sentry-1',
+          failureKind: 'sdk-api-call-error',
+        });
+
+        expect(fetchSpy).toHaveBeenCalledTimes(1);
+        const [endpoint, init] = fetchSpy.mock.calls[0];
+        expect(endpoint).toBe('https://o1.ingest.sentry.io/api/9/envelope/');
+        const envelope = String(init?.body);
+        const event = JSON.parse(envelope.split('\n')[2]) as {
+          tags: Record<string, string>;
+          contexts: { completion_error: Record<string, unknown> };
+        };
+        expect(event.tags).toMatchObject({
+          source: 'worker',
+          request_id: 'req-sentry-1',
+          failure_kind: 'sdk-api-call-error',
+          stage: 'generation',
+          provider_id: 'anthropic',
+          model_id: 'throw-structured',
+          upstream_host: 'api.synthetic.new',
+          upstream_status: '504',
+        });
+        expect(event.contexts.completion_error).toMatchObject({ statusCode: 504 });
+        // The envelope carries only the bounded/redacted summary — no prompt text.
+        expect(envelope).not.toContain('Generate secret prompt');
+        expect(envelope).not.toContain('Private source title');
+        expect(envelope).not.toContain('should-not-log');
+
+        fetchSpy.mockRestore();
+        errorSpy.mockRestore();
+      });
+
+      it('never sends errorMessage to Sentry, even when a secret sits within the 300-char bound', async () => {
+        const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+        const fetchSpy = vi
+          .spyOn(globalThis, 'fetch')
+          .mockResolvedValue(new Response(null, { status: 200 }));
+        const secret = 'sk-live-IN-BOUND-SECRET-doNotLog-9f8e7d6c5b4a';
+        const req = createRequest({
+          headers: { 'X-Request-ID': 'req-sentry-bound' },
+          body: {
+            providerId: 'anthropic',
+            modelId: 'throw-hostile-upstream-in-bound',
+            request: { messages: [{ role: 'user', content: 'x' }], maxTokens: 1000 },
+            structured: true,
+          },
+        });
+
+        const res = await handleProxyRequest(req, {
+          ...defaultEnv,
+          SENTRY_DSN: 'https://pub@o1.ingest.sentry.io/9',
+        });
+        expect(res.status).toBe(500);
+
+        expect(fetchSpy).toHaveBeenCalledTimes(1);
+        const [, init] = fetchSpy.mock.calls[0];
+        const envelope = String(init?.body);
+        // The sentinel secret sits ~26 chars into the message — well inside the
+        // 300-char bound where `errorMessage` would otherwise carry it verbatim.
+        expect(envelope).not.toContain(secret);
+        expect(envelope).not.toContain('Upstream provider error');
+
+        const event = JSON.parse(envelope.split('\n')[2]) as {
+          contexts: { completion_error: Record<string, unknown> };
+        };
+        // Explicit allowlist, not `{ ...summary }`: `errorMessage` is absent, and
+        // no other (present or future) summary field rides along unannounced.
+        expect(Object.keys(event.contexts.completion_error).sort()).toEqual(
+          [
+            'code',
+            'errorName',
+            'failureKind',
+            'isRetryable',
+            'responseBodySnippet',
+            'statusCode',
+            'type',
+            'upstreamUrlHost',
+          ].sort(),
+        );
+        expect(event.contexts.completion_error).toMatchObject({
+          failureKind: 'sdk-api-call-error',
+          errorName: 'AI_APICallError',
+          statusCode: 500,
+          code: 'invalid_request',
+          type: 'invalid_request_error',
+          isRetryable: false,
+          upstreamUrlHost: 'api.synthetic.new',
+        });
+
+        fetchSpy.mockRestore();
+        errorSpy.mockRestore();
+      });
+
+      it('normalizes a hostile client-supplied stage to "unknown" before it reaches Sentry', async () => {
+        const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+        const fetchSpy = vi
+          .spyOn(globalThis, 'fetch')
+          .mockResolvedValue(new Response(null, { status: 200 }));
+        const hostileStage = 'x'.repeat(500);
+        // No `structured`, no `tools`, no `system` — none of inferStage's heuristic
+        // fallbacks fire, so an invalid `stage` must fall all the way to 'unknown'.
+        const req = createRequest({
+          headers: { 'X-Request-ID': 'req-sentry-stage' },
+          body: {
+            providerId: 'anthropic',
+            modelId: 'throw-synthetic-search',
+            request: { messages: [{ role: 'user', content: 'Search' }], maxTokens: 1000 },
+            stage: hostileStage,
+          },
+        });
+
+        const res = await handleProxyRequest(req, {
+          ...defaultEnv,
+          SENTRY_DSN: 'https://pub@o1.ingest.sentry.io/9',
+        });
+        expect(res.status).toBe(500);
+
+        expect(fetchSpy).toHaveBeenCalledTimes(1);
+        const [, init] = fetchSpy.mock.calls[0];
+        const envelope = String(init?.body);
+        const event = JSON.parse(envelope.split('\n')[2]) as {
+          message: string;
+          tags: Record<string, string>;
+        };
+        expect(event.tags.stage).toBe('unknown');
+        expect(event.message).toBe(`Worker completion failure: unknown - ${event.tags.failure_kind}`);
+        expect(envelope).not.toContain(hostileStage);
+
+        fetchSpy.mockRestore();
+        errorSpy.mockRestore();
+      });
+
+      it('does not emit to Sentry when SENTRY_DSN is unset, and keeps the body identical', async () => {
+        const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+        const fetchSpy = vi
+          .spyOn(globalThis, 'fetch')
+          .mockResolvedValue(new Response(null, { status: 200 }));
+        const req = createRequest({
+          headers: { 'X-Request-ID': 'req-none' },
+          body: {
+            providerId: 'anthropic',
+            modelId: 'throw-structured',
+            request: { messages: [{ role: 'user', content: 'Generate secret prompt' }], maxTokens: 1000 },
+            structured: true,
+          },
+        });
+
+        const res = await handleProxyRequest(req, defaultEnv);
+        expect(res.status).toBe(500);
+        const body = await res.json() as Record<string, unknown>;
+        expect(body).toEqual({
+          error: 'Proxy request failed',
+          requestId: 'req-none',
+          failureKind: 'sdk-api-call-error',
+        });
+        expect(fetchSpy).not.toHaveBeenCalled();
+
+        fetchSpy.mockRestore();
+        errorSpy.mockRestore();
+      });
+
+      it('does not emit to Sentry on a successful completion', async () => {
+        const fetchSpy = vi
+          .spyOn(globalThis, 'fetch')
+          .mockResolvedValue(new Response(null, { status: 200 }));
+
+        const res = await handleProxyRequest(createRequest(), {
+          ...defaultEnv,
+          SENTRY_DSN: 'https://pub@o1.ingest.sentry.io/9',
+        });
+        expect(res.status).toBe(200);
+        expect(fetchSpy).not.toHaveBeenCalled();
+
+        fetchSpy.mockRestore();
+      });
     });
   });
 
