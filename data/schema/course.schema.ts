@@ -319,6 +319,7 @@ const FlashcardDeckSchema = z.object({
 const SourceSchema = z.object({
   title: nonEmptyString,
   url: nonEmptyString.optional(),
+  finalUrl: nonEmptyString.optional(),
   accessedAt: nonEmptyString.optional(),
   usedIn: z.array(nonEmptyString).optional(),
   reliability: z.enum(['primary', 'secondary', 'supplementary']).optional(),
