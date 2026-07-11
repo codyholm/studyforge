@@ -1,0 +1,1069 @@
+/**
+ * Handler integration tests — /v1/complete transport dispatch.
+ *
+ * Split from handler.test.ts (the handler-test split): the streaming/research
+ * feature flags and the core completion transport dispatch (including
+ * Sentry emission on upstream failures). The transport layer is mocked
+ * to isolate handler logic.
+ */
+
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { handleProxyRequest } from '../handler.js';
+import { ERROR_MESSAGE_MAX_CHARS, TRUNCATION_SUFFIX } from '../redaction.js';
+import * as rateLimit from '../rate-limit.js';
+import * as dnsResolve from '../dns-resolve.js';
+import type { ProxyCompletionRequest } from '../types.js';
+import { createRequest, defaultEnv } from './handler-test-utils.js';
+
+
+// A re-armable rendezvous used to deterministically park a completion inside
+// the transport (after it has claimed the idempotency key, before it resolves)
+// so a second concurrent request can observe the in-progress (202) replay path.
+const { hang } = vi.hoisted(() => {
+  const hang = {
+    reached: () => {},
+    reachedPromise: Promise.resolve<void>(undefined),
+    gate: Promise.resolve<void>(undefined),
+    release: () => {},
+    arm() {
+      hang.reachedPromise = new Promise<void>((resolve) => { hang.reached = resolve; });
+      hang.gate = new Promise<void>((resolve) => { hang.release = resolve; });
+    },
+  };
+  return { hang };
+});
+
+// Mock transports and rate limiting
+vi.mock('../transports/vercel-ai.js', () => ({
+  VercelAITransport: class {
+    name = 'vercel-ai';
+    async complete(request: { providerId: string; modelId: string }) {
+      if (request.modelId === 'hang-until-released') {
+        // Signal that the idempotency key is already claimed and we are parked
+        // upstream, then block until the test releases us.
+        hang.reached();
+        await hang.gate;
+        return {
+          content: 'released response',
+          usage: { inputTokens: 1, outputTokens: 1 },
+          finishReason: 'stop',
+          stepCount: 1,
+          toolCallCount: 0,
+        };
+      }
+
+      if (request.modelId === 'throw-synthetic-search') {
+        const error = new Error('Synthetic search failed with HTTP 401');
+        error.name = 'WebSearchError';
+        Object.assign(error, {
+          status: 401,
+          responseBodySnippet: '{"error":"bad key","token":"[redacted]"}',
+        });
+        throw error;
+      }
+
+      if (request.providerId === 'synthetic') {
+        return {
+          content: 'synthetic response',
+          usage: { inputTokens: 10, outputTokens: 20 },
+          finishReason: 'stop',
+          sources: [{
+            url: 'https://example.test/search-result',
+            title: 'Synthetic private source title',
+            snippet: 'Synthetic private source snippet',
+          }],
+          search: {
+            provider: 'synthetic',
+            queryCount: 1,
+            resultCount: 1,
+            durationMs: 33,
+          },
+          stepCount: 1,
+          toolCallCount: 0,
+        };
+      }
+
+      return {
+        content: 'mock response',
+        usage: { inputTokens: 10, outputTokens: 20 },
+        finishReason: 'stop',
+        stepCount: 1,
+        toolCallCount: 0,
+      };
+    }
+    async *stream() {
+      yield { done: false, delta: 'hello' };
+      yield {
+        done: true,
+        delta: '',
+        usage: { inputTokens: 5, outputTokens: 10 },
+        finishReason: 'stop',
+        stepCount: 1,
+        toolCallCount: 0,
+      };
+    }
+    async generateStructured(request: { modelId: string }, schema: { parse(value: unknown): unknown }) {
+      if (request.modelId === 'throw-structured') {
+        const error = new Error('upstream timed out');
+        error.name = 'AI_APICallError';
+        Object.assign(error, {
+          statusCode: 504,
+          code: 'gateway_timeout',
+          isRetryable: true,
+          url: 'https://api.synthetic.new/openai/v1/chat/completions?prompt=Generate%20secret%20prompt',
+          responseHeaders: {
+            'cf-ray': 'test-ray-123-SEA',
+            'content-type': 'application/json',
+            server: 'cloudflare',
+            authorization: 'Bearer should-not-log',
+            'set-cookie': 'session=should-not-log',
+          },
+          responseBody: JSON.stringify({
+            error: 'provider timeout',
+            prompt: 'Generate secret prompt',
+            sourceTitle: 'Private source title',
+            sourceText: 'Private source text',
+          }),
+        });
+        throw error;
+      }
+
+      if (request.modelId === 'throw-hostile-upstream') {
+        // Simulates an error whose message embeds a long fake-secret-bearing
+        // upstream body (the before the error-handling hardening FetchTransport leak vector). The secret
+        // sits far beyond the 300-char message bound and inside a redacted body.
+        const secret = 'sk-live-HOSTILE-SECRET-doNotLog-9f8e7d6c5b4a';
+        const longFiller = 'x'.repeat(600);
+        const error = new Error(`Upstream provider error: ${longFiller} ${secret}`);
+        error.name = 'AI_APICallError';
+        Object.assign(error, {
+          statusCode: 500,
+          responseBody: JSON.stringify({
+            error: 'boom',
+            apiKey: secret,
+            prompt: 'the full user prompt and private source material',
+          }),
+        });
+        throw error;
+      }
+
+      if (request.modelId === 'throw-hostile-upstream-in-bound') {
+        // Same threat model as `throw-hostile-upstream`, but the sentinel secret
+        // sits well WITHIN the 300-char `errorMessage` bound instead of past it —
+        // the exact gap `throw-hostile-upstream` cannot exercise, since truncation
+        // there hides the secret by accident (it's placed past the cutoff) rather
+        // than by any actual redaction. All classification fields are populated so
+        // a Sentry-emission test can assert the full allowlisted key set is sent.
+        const secret = 'sk-live-IN-BOUND-SECRET-doNotLog-9f8e7d6c5b4a';
+        const error = new Error(`Upstream provider error: ${secret}`);
+        error.name = 'AI_APICallError';
+        Object.assign(error, {
+          statusCode: 500,
+          code: 'invalid_request',
+          type: 'invalid_request_error',
+          isRetryable: false,
+          url: 'https://api.synthetic.new/openai/v1/chat/completions',
+          responseBody: JSON.stringify({ error: 'boom' }),
+        });
+        throw error;
+      }
+
+      if (request.modelId === 'throw-retry-error') {
+        const lastError = new Error('final attempt failed');
+        lastError.name = 'AI_APICallError';
+        Object.assign(lastError, {
+          statusCode: 529,
+          code: 'overloaded_error',
+          responseBody: JSON.stringify({ error: 'overloaded', prompt: 'nested secret prompt' }),
+        });
+        const error = new Error('Failed after 3 attempts');
+        error.name = 'AI_RetryError';
+        Object.assign(error, {
+          reason: 'maxRetriesExceeded',
+          errors: [lastError, lastError, lastError],
+          lastError,
+        });
+        throw error;
+      }
+
+      if (request.modelId === 'throw-no-object') {
+        const error = new Error('No object generated: response did not match schema');
+        error.name = 'AI_NoObjectGeneratedError';
+        Object.assign(error, {
+          text: 'PRIVATE MODEL OUTPUT DERIVED FROM SOURCE MATERIAL '.repeat(10),
+        });
+        throw error;
+      }
+
+      if (request.modelId === 'malformed-model-sources') {
+        const parsed = schema.parse({
+          schemaVersion: '1.0',
+          meta: {
+            id: 'test-1',
+            title: 'Worker Structured Course',
+            description: 'A generated course.',
+            icon: '📚',
+            courseType: 'full-course',
+            difficulty: 'beginner',
+            tags: [],
+            createdAt: '2026-05-08T00:00:00.000Z',
+            generatedBy: 'ai',
+          },
+          competencies: [{ id: 'general', name: 'General', color: '#3b82f6' }],
+          tabs: [{
+            id: 'main',
+            label: 'Main',
+            icon: '📖',
+            sections: [{
+              type: 'overview',
+              title: 'Overview',
+              data: { keyPoints: ['Useful point'] },
+            }],
+          }],
+          flashcards: { groups: [] },
+          quiz: { questions: [] },
+          sources: [{ title: '', url: 42, reliability: 'invented' }],
+        });
+
+        return {
+          content: JSON.stringify(parsed),
+          usage: { inputTokens: 10, outputTokens: 20 },
+          finishReason: 'stop',
+          stepCount: 1,
+          toolCallCount: 0,
+        };
+      }
+
+      return {
+        content: '{"test": true}',
+        usage: { inputTokens: 10, outputTokens: 20 },
+        finishReason: 'stop',
+        stepCount: 1,
+        toolCallCount: 0,
+      };
+    }
+  },
+}));
+
+vi.mock('../transports/fetch.js', () => ({
+  FetchTransport: class {
+    name = 'fetch';
+    async complete() {
+      return {
+        content: 'fetch response',
+        usage: { inputTokens: 10, outputTokens: 20 },
+        finishReason: 'stop',
+        stepCount: 1,
+        toolCallCount: 0,
+      };
+    }
+    async *stream() {
+      yield { done: true, delta: '' };
+    }
+  },
+}));
+
+vi.mock('../rate-limit.js', () => ({
+  checkRateLimit: vi.fn().mockResolvedValue({ allowed: true }),
+  checkSourceVerificationRateLimit: vi.fn().mockResolvedValue({ allowed: true }),
+  // the atomic /v1/complete gate (DeviceGuardDO beginRequest/
+  // completeRequest RPC pair). Default 'ok' so most tests never think about
+  // accounting; tests that exercise gate behavior (idempotency replay,
+  // concurrency, quota) override these per-test — see useRealAccountingGate.
+  beginRequest: vi.fn().mockResolvedValue({ kind: 'ok' }),
+  completeRequest: vi.fn().mockResolvedValue(undefined),
+  recordUsage: vi.fn(),
+}));
+
+// the DNS-over-HTTPS resolver is mocked so tests never make real DoH
+// requests and so existing globalThis.fetch call-count assertions stay stable.
+// Default resolves to no addresses (allow); individual tests override per call.
+vi.mock('../dns-resolve.js', () => ({
+  resolveHostIps: vi.fn(),
+}));
+
+vi.mock('../providers.js', () => {
+  // Mirrors providers.ts's real KNOWN_PROVIDER_IDS. This file fully mocks
+  // ../providers.js, so nothing pins this literal to the real export the way
+  // providers.test.ts pins the actual array — if providers.ts's KNOWN_PROVIDER_IDS
+  // ever changes, this literal must be updated too.
+  const knownProviderIds = ['synthetic', 'anthropic', 'google', 'openai'];
+  return {
+    resolveProviderRoute: vi.fn((providerId: string) => ({
+      providerId,
+      baseURL: 'https://api.anthropic.com',
+      apiKey: 'test-key',
+    })),
+    KNOWN_PROVIDER_IDS: knownProviderIds,
+    isKnownProviderId: (value: unknown) =>
+      typeof value === 'string' && knownProviderIds.includes(value),
+  };
+});
+
+const tinyDiagnosticCompletionPayload = {
+  stage: 'analysis',
+  providerId: 'synthetic',
+  modelId: 'hf:moonshotai/Kimi-K2.6',
+  request: {
+    system: 'Reply with one short sentence for a StudyForge network diagnostic.',
+    messages: [{ role: 'user', content: 'Say diagnostic ok.' }],
+    maxTokens: 24,
+    temperature: 0,
+    responseFormat: 'text',
+  },
+  stream: false,
+} satisfies ProxyCompletionRequest;
+
+describe('handleProxyRequest', () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    vi.clearAllMocks();
+    vi.mocked(rateLimit.checkRateLimit).mockResolvedValue({ allowed: true });
+    vi.mocked(rateLimit.checkSourceVerificationRateLimit).mockResolvedValue({ allowed: true });
+    // clearAllMocks() clears call history but NOT a mockImplementation set by
+    // a previous test (e.g. useRealAccountingGate) — reassert the canned
+    // default every test so real-gate overrides never leak across tests.
+    vi.mocked(rateLimit.beginRequest).mockResolvedValue({ kind: 'ok' });
+    vi.mocked(rateLimit.completeRequest).mockResolvedValue(undefined);
+    vi.mocked(dnsResolve.resolveHostIps).mockResolvedValue([]);
+  });
+
+  // -----------------------------------------------------------------------
+  // Feature flags
+  // -----------------------------------------------------------------------
+  describe('feature flags', () => {
+    it('returns 503 when streaming is disabled', async () => {
+      const req = createRequest({
+        body: {
+          providerId: 'anthropic',
+          modelId: 'claude-sonnet',
+          request: { messages: [{ role: 'user', content: 'Hello' }] },
+          stream: true,
+        },
+      });
+      const res = await handleProxyRequest(req, {
+        ...defaultEnv,
+        PROXY_DISABLE_STREAMING: 'true',
+      });
+      expect(res.status).toBe(503);
+    });
+
+    it('returns 503 when research is disabled and request is research', async () => {
+      const req = createRequest({
+        body: {
+          stage: 'research',
+          providerId: 'google',
+          modelId: 'gemini-2.0-flash',
+          request: {
+            system: 'Return ONLY a valid JSON research report.',
+            messages: [{ role: 'user', content: 'Hello' }],
+            tools: ['web_search'],
+          },
+        },
+      });
+      const res = await handleProxyRequest(req, {
+        ...defaultEnv,
+        PROXY_DISABLE_RESEARCH: 'true',
+      });
+      expect(res.status).toBe(503);
+    });
+  });
+
+  // -----------------------------------------------------------------------
+  // Transport dispatch
+  // -----------------------------------------------------------------------
+  describe('transport dispatch', () => {
+    it('logs per-call usage metadata without prompt content', async () => {
+      const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+      const req = createRequest({
+        body: {
+          stage: 'research',
+          providerId: 'anthropic',
+          modelId: 'claude-sonnet',
+          request: {
+            messages: [{ role: 'user', content: 'Hello' }],
+            maxTokens: 32000,
+            tools: ['web_search'],
+          },
+        },
+      });
+
+      const res = await handleProxyRequest(req, defaultEnv);
+      expect(res.status).toBe(200);
+
+      const usageCall = logSpy.mock.calls.find(([payload]) =>
+        typeof payload === 'object'
+        && payload !== null
+        && (payload as Record<string, unknown>).event === 'completion_usage',
+      );
+      expect(usageCall).toBeDefined();
+
+      const payload = usageCall?.[0] as Record<string, unknown>;
+      expect(payload).toMatchObject({
+        event: 'completion_usage',
+        status: 200,
+        stage: 'research',
+        providerId: 'anthropic',
+        modelId: 'claude-sonnet',
+        authType: 'byok',
+        structured: false,
+        stream: false,
+        toolCallCount: 0,
+        sourceCount: 0,
+        searchProvider: undefined,
+        searchQueryCount: 0,
+        searchResultCount: 0,
+        searchDurationMs: undefined,
+        stepCount: 1,
+        inputTokens: 10,
+        outputTokens: 20,
+        totalTokens: 30,
+        maxTokens: 32000,
+        finishReason: 'stop',
+      });
+      expect(JSON.stringify(payload)).not.toContain('Hello');
+      logSpy.mockRestore();
+    });
+
+    it('logs Synthetic search metadata without logging prompt or snippets', async () => {
+      const privatePrompt = 'private prompt token sf-private-prompt-123';
+      const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+      const req = createRequest({
+        body: {
+          stage: 'research',
+          providerId: 'synthetic',
+          modelId: 'synthetic-research-model',
+          request: {
+            messages: [{ role: 'user', content: privatePrompt }],
+            maxTokens: 32000,
+            tools: ['web_search'],
+          },
+        },
+      });
+
+      const res = await handleProxyRequest(req, defaultEnv);
+      expect(res.status).toBe(200);
+
+      const usageCall = logSpy.mock.calls.find(([payload]) =>
+        typeof payload === 'object'
+        && payload !== null
+        && (payload as Record<string, unknown>).event === 'completion_usage',
+      );
+      expect(usageCall).toBeDefined();
+
+      const payload = usageCall?.[0] as Record<string, unknown>;
+      expect(payload).toMatchObject({
+        event: 'completion_usage',
+        providerId: 'synthetic',
+        modelId: 'synthetic-research-model',
+        searchProvider: 'synthetic',
+        searchQueryCount: 1,
+        searchResultCount: 1,
+        searchDurationMs: 33,
+      });
+
+      const serializedPayload = JSON.stringify(payload);
+      expect(serializedPayload).not.toContain(privatePrompt);
+      expect(serializedPayload).not.toContain('Synthetic private source title');
+      expect(serializedPayload).not.toContain('Synthetic private source snippet');
+      logSpy.mockRestore();
+    });
+
+    it('returns 200 with completion response', async () => {
+      const req = createRequest();
+      const res = await handleProxyRequest(req, defaultEnv);
+      expect(res.status).toBe(200);
+
+      const body = await res.json() as Record<string, unknown>;
+      expect(body.content).toBe('mock response');
+      expect(body.usage).toEqual({ inputTokens: 10, outputTokens: 20 });
+    });
+
+    it('routes a tiny valid network diagnostic completion probe through the non-streaming handler', async () => {
+      const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+      const req = createRequest({
+        headers: { 'X-Request-ID': 'netdiag-test-valid' },
+        body: tinyDiagnosticCompletionPayload,
+      });
+
+      const res = await handleProxyRequest(req, defaultEnv);
+      const body = await res.json() as Record<string, unknown>;
+
+      expect(res.status).toBe(200);
+      expect(body.content).toBe('synthetic response');
+      expect(body.usage).toEqual({ inputTokens: 10, outputTokens: 20 });
+      // the completion path counts the attempt up front via the
+      // atomic beginRequest gate (one timing) rather than recordUsage-on-success.
+      expect(rateLimit.checkRateLimit).toHaveBeenCalledWith('test-device', 'byok', undefined, undefined);
+      expect(rateLimit.beginRequest).toHaveBeenCalledWith(
+        'test-device',
+        expect.objectContaining({ authType: 'byok', adminBypass: false, requestId: 'netdiag-test-valid' }),
+        undefined,
+      );
+      expect(rateLimit.recordUsage).not.toHaveBeenCalled();
+
+      const usageCall = logSpy.mock.calls.find(([payload]) =>
+        typeof payload === 'object'
+        && payload !== null
+        && (payload as Record<string, unknown>).event === 'completion_usage',
+      );
+      expect(usageCall).toBeDefined();
+
+      const payload = usageCall?.[0] as Record<string, unknown>;
+      expect(payload).toMatchObject({
+        event: 'completion_usage',
+        status: 200,
+        stage: 'analysis',
+        providerId: 'synthetic',
+        modelId: 'hf:moonshotai/Kimi-K2.6',
+        authType: 'byok',
+        requestId: 'netdiag-test-valid',
+        structured: false,
+        stream: false,
+        toolCallCount: 0,
+        sourceCount: 1,
+        searchProvider: 'synthetic',
+        searchQueryCount: 1,
+        searchResultCount: 1,
+        searchDurationMs: 33,
+        stepCount: 1,
+        inputTokens: 10,
+        outputTokens: 20,
+        totalTokens: 30,
+        maxTokens: 24,
+        finishReason: 'stop',
+      });
+      expect(JSON.stringify(payload)).not.toContain('Say diagnostic ok.');
+      logSpy.mockRestore();
+    });
+
+    it('returns SSE stream for stream=true requests', async () => {
+      const req = createRequest({
+        body: {
+          providerId: 'anthropic',
+          modelId: 'claude-sonnet',
+          request: { messages: [{ role: 'user', content: 'Hello' }] },
+          stream: true,
+        },
+      });
+      const res = await handleProxyRequest(req, defaultEnv);
+      expect(res.status).toBe(200);
+      expect(res.headers.get('Content-Type')).toBe('text/event-stream');
+    });
+
+    it('returns structured output for structured=true requests', async () => {
+      const req = createRequest({
+        body: {
+          providerId: 'anthropic',
+          modelId: 'claude-sonnet',
+          request: { messages: [{ role: 'user', content: 'Generate' }], maxTokens: 1000 },
+          structured: true,
+        },
+      });
+      const res = await handleProxyRequest(req, defaultEnv);
+      expect(res.status).toBe(200);
+
+      const body = await res.json() as Record<string, unknown>;
+      expect(body.content).toBe('{"test": true}');
+    });
+
+    it('uses a pre-normalization schema for structured model sources', async () => {
+      const req = createRequest({
+        body: {
+          providerId: 'anthropic',
+          modelId: 'malformed-model-sources',
+          request: { messages: [{ role: 'user', content: 'Generate' }], maxTokens: 1000 },
+          structured: true,
+        },
+      });
+      const res = await handleProxyRequest(req, defaultEnv);
+      expect(res.status).toBe(200);
+
+      const body = await res.json() as Record<string, unknown>;
+      expect(String(body.content)).toContain('"sources"');
+    });
+
+    it('masks provider error messages for normal structured failures', async () => {
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const req = createRequest({
+        body: {
+          providerId: 'anthropic',
+          modelId: 'throw-structured',
+          request: { messages: [{ role: 'user', content: 'Generate secret prompt' }], maxTokens: 1000 },
+          structured: true,
+        },
+      });
+
+      const res = await handleProxyRequest(req, defaultEnv);
+      expect(res.status).toBe(500);
+
+      const body = await res.json() as Record<string, unknown>;
+      // Masking string is unchanged; requestId/failureKind are additive only.
+      expect(body.error).toBe('Proxy request failed');
+      expect(body.failureKind).toBe('sdk-api-call-error');
+      expect(body.details).toBeUndefined();
+
+      const errorCall = errorSpy.mock.calls.find(([payload]) =>
+        typeof payload === 'object'
+        && payload !== null
+        && (payload as Record<string, unknown>).event === 'completion_error',
+      );
+      expect(errorCall).toBeDefined();
+
+      const payload = errorCall?.[0] as Record<string, unknown>;
+      expect(payload).toMatchObject({
+        event: 'completion_error',
+        stage: 'generation',
+        providerId: 'anthropic',
+        modelId: 'throw-structured',
+        authType: 'byok',
+        structured: true,
+        stream: false,
+        maxTokens: 1000,
+        failureKind: 'sdk-api-call-error',
+        errorName: 'AI_APICallError',
+        errorMessage: 'upstream timed out',
+        statusCode: 504,
+        code: 'gateway_timeout',
+        isRetryable: true,
+        upstreamUrlHost: 'api.synthetic.new',
+        upstreamUrlPath: '/openai/v1/chat/completions',
+        upstreamResponseHeaders: {
+          'cf-ray': 'test-ray-123-SEA',
+          'content-type': 'application/json',
+          server: 'cloudflare',
+        },
+        responseBodySnippet: '{"error":"[redacted]"}',
+      });
+      expect(JSON.stringify(payload)).not.toContain('Generate secret prompt');
+      expect(JSON.stringify(payload)).not.toContain('Private source title');
+      expect(JSON.stringify(payload)).not.toContain('Private source text');
+      expect(JSON.stringify(payload)).not.toContain('authorization');
+      expect(JSON.stringify(payload)).not.toContain('should-not-log');
+      expect(JSON.stringify(payload)).not.toContain('set-cookie');
+      errorSpy.mockRestore();
+    });
+
+    it('logs sanitized Synthetic search error snippets', async () => {
+      const unsanitizedPromptKey = 'sf-unsanitized-prompt-key-456';
+      const unsanitizedByokKey = 'sk-live-unsanitized-search-key';
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const req = createRequest({
+        headers: { 'X-BYOK-Key': unsanitizedByokKey },
+        body: {
+          stage: 'research',
+          providerId: 'synthetic',
+          modelId: 'throw-synthetic-search',
+          request: {
+            messages: [{ role: 'user', content: `Search with ${unsanitizedPromptKey}` }],
+            maxTokens: 32000,
+            tools: ['web_search'],
+          },
+        },
+      });
+
+      const res = await handleProxyRequest(req, defaultEnv);
+      expect(res.status).toBe(500);
+
+      const errorCall = errorSpy.mock.calls.find(([payload]) =>
+        typeof payload === 'object'
+        && payload !== null
+        && (payload as Record<string, unknown>).event === 'completion_error',
+      );
+      expect(errorCall).toBeDefined();
+
+      const payload = errorCall?.[0] as Record<string, unknown>;
+      expect(payload).toMatchObject({
+        event: 'completion_error',
+        providerId: 'synthetic',
+        modelId: 'throw-synthetic-search',
+        errorName: 'WebSearchError',
+        statusCode: 401,
+        responseBodySnippet: '{"error":"[redacted]"}',
+      });
+
+      const serializedPayload = JSON.stringify(payload);
+      expect(serializedPayload).not.toContain(unsanitizedPromptKey);
+      expect(serializedPayload).not.toContain(unsanitizedByokKey);
+      errorSpy.mockRestore();
+    });
+
+    it('includes requestId and failureKind in the masked failure payload', async () => {
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const req = createRequest({
+        headers: { 'X-Request-ID': 'req-masked-123' },
+        body: {
+          providerId: 'anthropic',
+          modelId: 'throw-structured',
+          request: { messages: [{ role: 'user', content: 'Generate secret prompt' }], maxTokens: 1000 },
+          structured: true,
+        },
+      });
+
+      const res = await handleProxyRequest(req, defaultEnv);
+      expect(res.status).toBe(500);
+
+      const body = await res.json() as Record<string, unknown>;
+      expect(body).toEqual({
+        error: 'Proxy request failed',
+        requestId: 'req-masked-123',
+        failureKind: 'sdk-api-call-error',
+      });
+      errorSpy.mockRestore();
+    });
+
+    it('returns bounded provider details plus requestId/failureKind for admin-bypassed structured failures', async () => {
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const req = createRequest({
+        headers: { 'X-Admin-Bypass': 'debug-secret', 'X-Request-ID': 'req-admin-benign' },
+        body: {
+          providerId: 'anthropic',
+          modelId: 'throw-structured',
+          request: { messages: [{ role: 'user', content: 'Generate secret prompt' }], maxTokens: 1000 },
+          structured: true,
+        },
+      });
+
+      const res = await handleProxyRequest(req, { ...defaultEnv, ADMIN_SECRET: 'debug-secret' });
+      expect(res.status).toBe(500);
+
+      const body = await res.json() as Record<string, unknown>;
+      // For a benign short provider message the error/details values are UNCHANGED
+      // (mobile adapters.test.ts mirrors this exact shape); requestId + failureKind
+      // are additive only, so old mobile clients parse the response unchanged.
+      expect(body).toEqual({
+        error: 'upstream timed out',
+        details: 'AI_APICallError | status 504 | code gateway_timeout | upstream timed out',
+        requestId: 'req-admin-benign',
+        failureKind: 'sdk-api-call-error',
+      });
+      expect(rateLimit.checkRateLimit).not.toHaveBeenCalled();
+      expect(rateLimit.recordUsage).not.toHaveBeenCalled();
+      errorSpy.mockRestore();
+    });
+
+    it('bounds and redacts a hostile provider error on the admin-bypass path and in logs', async () => {
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const secret = 'sk-live-HOSTILE-SECRET-doNotLog-9f8e7d6c5b4a';
+      const req = createRequest({
+        headers: { 'X-Admin-Bypass': 'debug-secret', 'X-Request-ID': 'req-admin-hostile' },
+        body: {
+          providerId: 'anthropic',
+          modelId: 'throw-hostile-upstream',
+          request: { messages: [{ role: 'user', content: 'x' }], maxTokens: 1000 },
+          structured: true,
+        },
+      });
+
+      const res = await handleProxyRequest(req, { ...defaultEnv, ADMIN_SECRET: 'debug-secret' });
+      expect(res.status).toBe(500);
+
+      const body = await res.json() as Record<string, unknown>;
+      // Shape preserved (error + details keys), values bounded/redacted, fields additive.
+      expect(typeof body.error).toBe('string');
+      expect(typeof body.details).toBe('string');
+      expect(body.failureKind).toBe('sdk-api-call-error');
+      expect(body.requestId).toBe('req-admin-hostile');
+      // The fake secret appears NOWHERE in the response body.
+      expect(JSON.stringify(body)).not.toContain(secret);
+      // The client `error` message is bounded (length-capped with the truncation suffix).
+      expect((body.error as string).length).toBeLessThanOrEqual(
+        ERROR_MESSAGE_MAX_CHARS + TRUNCATION_SUFFIX.length,
+      );
+
+      // The fake secret appears NOWHERE in the structured log line either.
+      const errorCall = errorSpy.mock.calls.find(([payload]) =>
+        typeof payload === 'object'
+        && payload !== null
+        && (payload as Record<string, unknown>).event === 'completion_error',
+      );
+      expect(errorCall).toBeDefined();
+      const logPayload = errorCall?.[0] as Record<string, unknown>;
+      expect(JSON.stringify(logPayload)).not.toContain(secret);
+      expect(logPayload.failureKind).toBe('sdk-api-call-error');
+      expect((logPayload.errorMessage as string).length).toBeLessThanOrEqual(
+        ERROR_MESSAGE_MAX_CHARS + TRUNCATION_SUFFIX.length,
+      );
+      expect(logPayload.responseBodySnippet).toBe('{"error":"[redacted]"}');
+      errorSpy.mockRestore();
+    });
+
+    it('summarizes RetryError with a redacted one-level lastError drill-down and attempt count', async () => {
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const req = createRequest({
+        body: {
+          providerId: 'anthropic',
+          modelId: 'throw-retry-error',
+          request: { messages: [{ role: 'user', content: 'x' }], maxTokens: 1000 },
+          structured: true,
+        },
+      });
+
+      const res = await handleProxyRequest(req, defaultEnv);
+      expect(res.status).toBe(500);
+
+      const errorCall = errorSpy.mock.calls.find(([payload]) =>
+        typeof payload === 'object'
+        && payload !== null
+        && (payload as Record<string, unknown>).event === 'completion_error',
+      );
+      const logPayload = errorCall?.[0] as Record<string, unknown>;
+      expect(logPayload.failureKind).toBe('sdk-retry-error');
+      expect(logPayload.retryAttempts).toBe(3);
+
+      const lastError = logPayload.lastError as Record<string, unknown>;
+      expect(lastError).toBeDefined();
+      expect(lastError.failureKind).toBe('sdk-api-call-error');
+      expect(lastError.statusCode).toBe(529);
+      expect(lastError.responseBodySnippet).toBe('{"error":"[redacted]"}');
+      // The nested lastError never drills down further (one level only).
+      expect(lastError.lastError).toBeUndefined();
+      // The nested private prompt never leaks.
+      expect(JSON.stringify(logPayload)).not.toContain('nested secret prompt');
+      errorSpy.mockRestore();
+    });
+
+    it('records NoObjectGeneratedError output as a length only, never content', async () => {
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const rawOutput = 'PRIVATE MODEL OUTPUT DERIVED FROM SOURCE MATERIAL '.repeat(10);
+      const req = createRequest({
+        body: {
+          providerId: 'anthropic',
+          modelId: 'throw-no-object',
+          request: { messages: [{ role: 'user', content: 'x' }], maxTokens: 1000 },
+          structured: true,
+        },
+      });
+
+      const res = await handleProxyRequest(req, defaultEnv);
+      expect(res.status).toBe(500);
+
+      const errorCall = errorSpy.mock.calls.find(([payload]) =>
+        typeof payload === 'object'
+        && payload !== null
+        && (payload as Record<string, unknown>).event === 'completion_error',
+      );
+      const logPayload = errorCall?.[0] as Record<string, unknown>;
+      expect(logPayload.failureKind).toBe('sdk-no-object-generated');
+      expect(logPayload.textChars).toBe(rawOutput.length);
+      // The raw model output content never appears in the log.
+      expect(JSON.stringify(logPayload)).not.toContain('PRIVATE MODEL OUTPUT');
+      errorSpy.mockRestore();
+    });
+
+    it('uses FetchTransport when TRANSPORT_OVERRIDE=fetch', async () => {
+      const req = createRequest();
+      const res = await handleProxyRequest(req, {
+        ...defaultEnv,
+        TRANSPORT_OVERRIDE: 'fetch',
+      });
+      expect(res.status).toBe(200);
+
+      const body = await res.json() as Record<string, unknown>;
+      expect(body.content).toBe('fetch response');
+    });
+
+    describe('Sentry emission', () => {
+      it('emits a Sentry envelope carrying requestId and failureKind when SENTRY_DSN is set', async () => {
+        const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+        const fetchSpy = vi
+          .spyOn(globalThis, 'fetch')
+          .mockResolvedValue(new Response(null, { status: 200 }));
+        const req = createRequest({
+          headers: { 'X-Request-ID': 'req-sentry-1' },
+          body: {
+            providerId: 'anthropic',
+            modelId: 'throw-structured',
+            request: { messages: [{ role: 'user', content: 'Generate secret prompt' }], maxTokens: 1000 },
+            structured: true,
+          },
+        });
+
+        const res = await handleProxyRequest(req, {
+          ...defaultEnv,
+          SENTRY_DSN: 'https://pub@o1.ingest.sentry.io/9',
+        });
+        expect(res.status).toBe(500);
+
+        // The client response body is byte-identical to the no-DSN masked failure.
+        const body = await res.json() as Record<string, unknown>;
+        expect(body).toEqual({
+          error: 'Proxy request failed',
+          requestId: 'req-sentry-1',
+          failureKind: 'sdk-api-call-error',
+        });
+
+        expect(fetchSpy).toHaveBeenCalledTimes(1);
+        const [endpoint, init] = fetchSpy.mock.calls[0];
+        expect(endpoint).toBe('https://o1.ingest.sentry.io/api/9/envelope/');
+        const envelope = String(init?.body);
+        const event = JSON.parse(envelope.split('\n')[2]) as {
+          tags: Record<string, string>;
+          contexts: { completion_error: Record<string, unknown> };
+        };
+        expect(event.tags).toMatchObject({
+          source: 'worker',
+          request_id: 'req-sentry-1',
+          failure_kind: 'sdk-api-call-error',
+          stage: 'generation',
+          provider_id: 'anthropic',
+          model_id: 'throw-structured',
+          upstream_host: 'api.synthetic.new',
+          upstream_status: '504',
+        });
+        expect(event.contexts.completion_error).toMatchObject({ statusCode: 504 });
+        // The envelope carries only the bounded/redacted summary — no prompt text.
+        expect(envelope).not.toContain('Generate secret prompt');
+        expect(envelope).not.toContain('Private source title');
+        expect(envelope).not.toContain('should-not-log');
+
+        fetchSpy.mockRestore();
+        errorSpy.mockRestore();
+      });
+
+      it('never sends errorMessage to Sentry, even when a secret sits within the 300-char bound', async () => {
+        const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+        const fetchSpy = vi
+          .spyOn(globalThis, 'fetch')
+          .mockResolvedValue(new Response(null, { status: 200 }));
+        const secret = 'sk-live-IN-BOUND-SECRET-doNotLog-9f8e7d6c5b4a';
+        const req = createRequest({
+          headers: { 'X-Request-ID': 'req-sentry-bound' },
+          body: {
+            providerId: 'anthropic',
+            modelId: 'throw-hostile-upstream-in-bound',
+            request: { messages: [{ role: 'user', content: 'x' }], maxTokens: 1000 },
+            structured: true,
+          },
+        });
+
+        const res = await handleProxyRequest(req, {
+          ...defaultEnv,
+          SENTRY_DSN: 'https://pub@o1.ingest.sentry.io/9',
+        });
+        expect(res.status).toBe(500);
+
+        expect(fetchSpy).toHaveBeenCalledTimes(1);
+        const [, init] = fetchSpy.mock.calls[0];
+        const envelope = String(init?.body);
+        // The sentinel secret sits ~26 chars into the message — well inside the
+        // 300-char bound where `errorMessage` would otherwise carry it verbatim.
+        expect(envelope).not.toContain(secret);
+        expect(envelope).not.toContain('Upstream provider error');
+
+        const event = JSON.parse(envelope.split('\n')[2]) as {
+          contexts: { completion_error: Record<string, unknown> };
+        };
+        // Explicit allowlist, not `{ ...summary }`: `errorMessage` is absent, and
+        // no other (present or future) summary field rides along unannounced.
+        expect(Object.keys(event.contexts.completion_error).sort()).toEqual(
+          [
+            'code',
+            'errorName',
+            'failureKind',
+            'isRetryable',
+            'responseBodySnippet',
+            'statusCode',
+            'type',
+            'upstreamUrlHost',
+          ].sort(),
+        );
+        expect(event.contexts.completion_error).toMatchObject({
+          failureKind: 'sdk-api-call-error',
+          errorName: 'AI_APICallError',
+          statusCode: 500,
+          code: 'invalid_request',
+          type: 'invalid_request_error',
+          isRetryable: false,
+          upstreamUrlHost: 'api.synthetic.new',
+        });
+
+        fetchSpy.mockRestore();
+        errorSpy.mockRestore();
+      });
+
+      it('normalizes a hostile client-supplied stage to "unknown" before it reaches Sentry', async () => {
+        const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+        const fetchSpy = vi
+          .spyOn(globalThis, 'fetch')
+          .mockResolvedValue(new Response(null, { status: 200 }));
+        const hostileStage = 'x'.repeat(500);
+        // No `structured`, no `tools`, no `system` — none of inferStage's heuristic
+        // fallbacks fire, so an invalid `stage` must fall all the way to 'unknown'.
+        const req = createRequest({
+          headers: { 'X-Request-ID': 'req-sentry-stage' },
+          body: {
+            providerId: 'anthropic',
+            modelId: 'throw-synthetic-search',
+            request: { messages: [{ role: 'user', content: 'Search' }], maxTokens: 1000 },
+            stage: hostileStage,
+          },
+        });
+
+        const res = await handleProxyRequest(req, {
+          ...defaultEnv,
+          SENTRY_DSN: 'https://pub@o1.ingest.sentry.io/9',
+        });
+        expect(res.status).toBe(500);
+
+        expect(fetchSpy).toHaveBeenCalledTimes(1);
+        const [, init] = fetchSpy.mock.calls[0];
+        const envelope = String(init?.body);
+        const event = JSON.parse(envelope.split('\n')[2]) as {
+          message: string;
+          tags: Record<string, string>;
+        };
+        expect(event.tags.stage).toBe('unknown');
+        expect(event.message).toBe(`Worker completion failure: unknown - ${event.tags.failure_kind}`);
+        expect(envelope).not.toContain(hostileStage);
+
+        fetchSpy.mockRestore();
+        errorSpy.mockRestore();
+      });
+
+      it('does not emit to Sentry when SENTRY_DSN is unset, and keeps the body identical', async () => {
+        const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+        const fetchSpy = vi
+          .spyOn(globalThis, 'fetch')
+          .mockResolvedValue(new Response(null, { status: 200 }));
+        const req = createRequest({
+          headers: { 'X-Request-ID': 'req-none' },
+          body: {
+            providerId: 'anthropic',
+            modelId: 'throw-structured',
+            request: { messages: [{ role: 'user', content: 'Generate secret prompt' }], maxTokens: 1000 },
+            structured: true,
+          },
+        });
+
+        const res = await handleProxyRequest(req, defaultEnv);
+        expect(res.status).toBe(500);
+        const body = await res.json() as Record<string, unknown>;
+        expect(body).toEqual({
+          error: 'Proxy request failed',
+          requestId: 'req-none',
+          failureKind: 'sdk-api-call-error',
+        });
+        expect(fetchSpy).not.toHaveBeenCalled();
+
+        fetchSpy.mockRestore();
+        errorSpy.mockRestore();
+      });
+
+      it('does not emit to Sentry on a successful completion', async () => {
+        const fetchSpy = vi
+          .spyOn(globalThis, 'fetch')
+          .mockResolvedValue(new Response(null, { status: 200 }));
+
+        const res = await handleProxyRequest(createRequest(), {
+          ...defaultEnv,
+          SENTRY_DSN: 'https://pub@o1.ingest.sentry.io/9',
+        });
+        expect(res.status).toBe(200);
+        expect(fetchSpy).not.toHaveBeenCalled();
+
+        fetchSpy.mockRestore();
+      });
+    });
+  });
+});
