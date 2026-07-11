@@ -1,352 +1,149 @@
-import type { AuthType, KVNamespace } from './types.js';
+import type { AuthType, DurableObjectNamespace, ProxyCompletionResponse } from './types.js';
+import {
+  MemoryGuardStorage,
+  RATE_LIMITS_PER_HOUR,
+  coreBeginRequest,
+  coreCheckAndRecordSourceVerification,
+  coreCheckRateLimit,
+  coreCompleteRequest,
+  coreRecordUsage,
+  limitForAuthType,
+  sourceVerificationLimitForAuthType,
+  type BeginRequestResult,
+  type CompleteRequestOutcome,
+  type GuardRateVerdict,
+} from './device-guard-do.js';
+
+// DEVICE_GUARD (a per-device Durable Object) replaces the KV-backed
+// counters and per-isolate concurrency/idempotency Maps this module used to
+// own. Re-exported for callers that imported the thresholds from here.
+export { RATE_LIMITS_PER_HOUR, limitForAuthType, sourceVerificationLimitForAuthType };
+export type { BeginRequestResult } from './device-guard-do.js';
 
 // ---------------------------------------------------------------------------
-// In-memory fallback for local dev (no KV binding)
+// In-memory fallback for local dev without a DEVICE_GUARD binding. One
+// storage instance per device, mirroring how a real DeviceGuardDO instance
+// is scoped; the SAME core* functions run against it as against the real DO.
 // ---------------------------------------------------------------------------
 
-interface SlidingWindow {
-  startedAt: number;
-  count: number;
-}
+const memoryDevices = new Map<string, MemoryGuardStorage>();
 
-const memoryWindows = new Map<string, SlidingWindow>();
-const activeRequests = new Map<string, number>();
+let deviceGuardFallbackWarned = false;
 
-let kvFallbackWarned = false;
-
-function warnKVFallback() {
-  if (!kvFallbackWarned) {
+function warnDeviceGuardFallback() {
+  if (!deviceGuardFallbackWarned) {
     // eslint-disable-next-line no-console
-    console.warn('RATE_LIMIT KV namespace not bound — using in-memory rate limiting (not suitable for production)');
-    kvFallbackWarned = true;
+    console.warn('DEVICE_GUARD Durable Object not bound — using in-memory accounting (not suitable for production)');
+    deviceGuardFallbackWarned = true;
   }
+}
+
+function memoryStorageFor(deviceId: string): MemoryGuardStorage {
+  let storage = memoryDevices.get(deviceId);
+  if (!storage) {
+    storage = new MemoryGuardStorage();
+    memoryDevices.set(deviceId, storage);
+  }
+  return storage;
 }
 
 // ---------------------------------------------------------------------------
-// Shared helpers
-// ---------------------------------------------------------------------------
-
-function hourWindow(now: number): number {
-  return Math.floor(now / 3_600_000);
-}
-
-// Server policy — worker-local, not shared with the mobile app's AI_BUDGETS.
-export const RATE_LIMITS_PER_HOUR = {
-  generation: { free: 1, credits: 10, byok: 30 },
-  sourceVerification: { free: 10, credits: 60, byok: 120 },
-} as const;
-
-export function limitForAuthType(authType: AuthType): number {
-  if (authType === 'free') return RATE_LIMITS_PER_HOUR.generation.free;
-  if (authType === 'credits') return RATE_LIMITS_PER_HOUR.generation.credits;
-  return RATE_LIMITS_PER_HOUR.generation.byok;
-}
-
-export function sourceVerificationLimitForAuthType(authType: AuthType): number {
-  if (authType === 'free') return RATE_LIMITS_PER_HOUR.sourceVerification.free;
-  if (authType === 'credits') return RATE_LIMITS_PER_HOUR.sourceVerification.credits;
-  return RATE_LIMITS_PER_HOUR.sourceVerification.byok;
-}
-
-// ---------------------------------------------------------------------------
-// KV-backed rate limiting
-// ---------------------------------------------------------------------------
-
-function kvKey(authType: AuthType, deviceId: string, window: number, ip?: string): string {
-  if (authType === 'free' && ip) {
-    return `rl:free:${deviceId}:${ip}:${window}`;
-  }
-  return `rl:${authType}:${deviceId}:${window}`;
-}
-
-function sourceVerificationKvKey(authType: AuthType, deviceId: string, window: number, ip?: string): string {
-  if (authType === 'free' && ip) {
-    return `rl:source-verify:free:${deviceId}:${ip}:${window}`;
-  }
-  return `rl:source-verify:${authType}:${deviceId}:${window}`;
-}
-
-async function kvCheck(
-  kv: KVNamespace,
-  authType: AuthType,
-  deviceId: string,
-  now: number,
-  ip?: string,
-): Promise<{ allowed: boolean; retryAfterSeconds?: number; reason?: string }> {
-  const window = hourWindow(now);
-  const key = kvKey(authType, deviceId, window, ip);
-  const limit = limitForAuthType(authType);
-
-  const raw = await kv.get(key);
-  const count = raw ? Number(raw) : 0;
-
-  if (count >= limit) {
-    const windowStart = window * 3_600_000;
-    const retryAfterSeconds = Math.max(1, Math.ceil((windowStart + 3_600_000 - now) / 1000));
-    const reason = authType === 'free'
-      ? 'Free generation limit reached.'
-      : 'Hourly rate limit exceeded.';
-    return { allowed: false, retryAfterSeconds, reason };
-  }
-
-  return { allowed: true };
-}
-
-async function kvRecord(
-  kv: KVNamespace,
-  authType: AuthType,
-  deviceId: string,
-  now: number,
-  ip?: string,
-): Promise<void> {
-  const window = hourWindow(now);
-  const key = kvKey(authType, deviceId, window, ip);
-
-  const raw = await kv.get(key);
-  const count = raw ? Number(raw) : 0;
-
-  // TTL of 2 hours: the current window plus one extra hour for clock skew safety
-  await kv.put(key, String(count + 1), { expirationTtl: 7200 });
-}
-
-// combined check-and-record for a generation ATTEMPT. Mirrors the
-// source-verification helper below — a single get-then-put so the attempt is
-// counted BEFORE upstream work, regardless of whether it later succeeds or
-// fails. This is what closes the "failed expensive attempts are free to retry"
-// gap. Uses the same window key as kvCheck/kvRecord, so the counter is shared
-// with the early enforceRequestAccess check.
-//
-// Concurrency: still an unsynchronized get-then-put — best-effort under
-// concurrent isolates (accepted interim; DeviceGuardDO is the chosen
-// atomic replacement —.
-async function kvCheckAndRecordGeneration(
-  kv: KVNamespace,
-  authType: AuthType,
-  deviceId: string,
-  now: number,
-  ip?: string,
-): Promise<{ allowed: boolean; retryAfterSeconds?: number; reason?: string }> {
-  const window = hourWindow(now);
-  const key = kvKey(authType, deviceId, window, ip);
-  const limit = limitForAuthType(authType);
-
-  const raw = await kv.get(key);
-  const count = raw ? Number(raw) : 0;
-
-  if (count >= limit) {
-    const windowStart = window * 3_600_000;
-    const retryAfterSeconds = Math.max(1, Math.ceil((windowStart + 3_600_000 - now) / 1000));
-    const reason = authType === 'free'
-      ? 'Free generation limit reached.'
-      : 'Hourly rate limit exceeded.';
-    return { allowed: false, retryAfterSeconds, reason };
-  }
-
-  // TTL of 2 hours: the current window plus one extra hour for clock skew safety
-  await kv.put(key, String(count + 1), { expirationTtl: 7200 });
-  return { allowed: true };
-}
-
-function memoryCheckAndRecordGeneration(
-  authType: AuthType,
-  deviceId: string,
-  now: number,
-  ip?: string,
-): { allowed: boolean; retryAfterSeconds?: number; reason?: string } {
-  const window = hourWindow(now);
-  const key = kvKey(authType, deviceId, window, ip);
-  const limit = limitForAuthType(authType);
-
-  const existing = memoryWindows.get(key);
-  const count = !existing || existing.startedAt !== window ? 0 : existing.count;
-
-  if (count >= limit) {
-    const windowStart = window * 3_600_000;
-    const retryAfterSeconds = Math.max(1, Math.ceil((windowStart + 3_600_000 - now) / 1000));
-    const reason = authType === 'free'
-      ? 'Free generation limit reached.'
-      : 'Hourly rate limit exceeded.';
-    return { allowed: false, retryAfterSeconds, reason };
-  }
-
-  memoryWindows.set(key, { startedAt: window, count: count + 1 });
-  return { allowed: true };
-}
-
-async function kvCheckAndRecordSourceVerification(
-  kv: KVNamespace,
-  authType: AuthType,
-  deviceId: string,
-  now: number,
-  ip?: string,
-): Promise<{ allowed: boolean; retryAfterSeconds?: number; reason?: string }> {
-  const window = hourWindow(now);
-  const key = sourceVerificationKvKey(authType, deviceId, window, ip);
-  const limit = sourceVerificationLimitForAuthType(authType);
-
-  const raw = await kv.get(key);
-  const count = raw ? Number(raw) : 0;
-
-  if (count >= limit) {
-    const windowStart = window * 3_600_000;
-    const retryAfterSeconds = Math.max(1, Math.ceil((windowStart + 3_600_000 - now) / 1000));
-    return { allowed: false, retryAfterSeconds, reason: 'Source verification limit exceeded.' };
-  }
-
-  await kv.put(key, String(count + 1), { expirationTtl: 7200 });
-  return { allowed: true };
-}
-
-// ---------------------------------------------------------------------------
-// In-memory fallback (same logic, Map-based)
-// ---------------------------------------------------------------------------
-
-function memoryCheck(
-  authType: AuthType,
-  deviceId: string,
-  now: number,
-  ip?: string,
-): { allowed: boolean; retryAfterSeconds?: number; reason?: string } {
-  const window = hourWindow(now);
-  const key = kvKey(authType, deviceId, window, ip);
-  const limit = limitForAuthType(authType);
-
-  const existing = memoryWindows.get(key);
-  if (!existing || existing.startedAt !== window) {
-    return { allowed: true };
-  }
-
-  if (existing.count >= limit) {
-    const windowStart = window * 3_600_000;
-    const retryAfterSeconds = Math.max(1, Math.ceil((windowStart + 3_600_000 - now) / 1000));
-    const reason = authType === 'free'
-      ? 'Free generation limit reached.'
-      : 'Hourly rate limit exceeded.';
-    return { allowed: false, retryAfterSeconds, reason };
-  }
-
-  return { allowed: true };
-}
-
-function memoryRecord(authType: AuthType, deviceId: string, now: number, ip?: string): void {
-  const window = hourWindow(now);
-  const key = kvKey(authType, deviceId, window, ip);
-
-  const existing = memoryWindows.get(key);
-  if (!existing || existing.startedAt !== window) {
-    memoryWindows.set(key, { startedAt: window, count: 1 });
-    return;
-  }
-
-  existing.count += 1;
-  memoryWindows.set(key, existing);
-}
-
-function memoryCheckAndRecordSourceVerification(
-  authType: AuthType,
-  deviceId: string,
-  now: number,
-  ip?: string,
-): { allowed: boolean; retryAfterSeconds?: number; reason?: string } {
-  const window = hourWindow(now);
-  const key = sourceVerificationKvKey(authType, deviceId, window, ip);
-  const limit = sourceVerificationLimitForAuthType(authType);
-
-  const existing = memoryWindows.get(key);
-  const count = !existing || existing.startedAt !== window ? 0 : existing.count;
-
-  if (count >= limit) {
-    const windowStart = window * 3_600_000;
-    const retryAfterSeconds = Math.max(1, Math.ceil((windowStart + 3_600_000 - now) / 1000));
-    return { allowed: false, retryAfterSeconds, reason: 'Source verification limit exceeded.' };
-  }
-
-  memoryWindows.set(key, { startedAt: window, count: count + 1 });
-  return { allowed: true };
-}
-
-// ---------------------------------------------------------------------------
-// Public API
+// Public API — the three simple RPCs. Signatures match the retired KV-era
+// functions (deviceId, authType, <binding>, ip?, now?) so handler.ts's
+// non-/v1/complete call sites are unchanged.
 // ---------------------------------------------------------------------------
 
 export async function checkRateLimit(
   deviceId: string,
   authType: AuthType,
-  kv: KVNamespace | undefined,
+  deviceGuard: DurableObjectNamespace | undefined,
   ip?: string,
   now = Date.now(),
-): Promise<{ allowed: boolean; retryAfterSeconds?: number; reason?: string }> {
-  if (kv) {
-    return kvCheck(kv, authType, deviceId, now, ip);
+): Promise<GuardRateVerdict> {
+  if (deviceGuard) {
+    return deviceGuard.get(deviceGuard.idFromName(deviceId)).checkRateLimit({ authType, ip, now });
   }
-  warnKVFallback();
-  return memoryCheck(authType, deviceId, now, ip);
+  warnDeviceGuardFallback();
+  return coreCheckRateLimit(memoryStorageFor(deviceId), { authType, ip, now });
 }
 
 export async function recordUsage(
   deviceId: string,
   authType: AuthType,
-  kv: KVNamespace | undefined,
+  deviceGuard: DurableObjectNamespace | undefined,
   ip?: string,
   now = Date.now(),
 ): Promise<void> {
-  if (kv) {
-    return kvRecord(kv, authType, deviceId, now, ip);
+  if (deviceGuard) {
+    await deviceGuard.get(deviceGuard.idFromName(deviceId)).recordUsage({ authType, ip, now });
+    return;
   }
-  warnKVFallback();
-  memoryRecord(authType, deviceId, now, ip);
+  warnDeviceGuardFallback();
+  coreRecordUsage(memoryStorageFor(deviceId), { authType, ip, now });
 }
 
 export async function checkSourceVerificationRateLimit(
   deviceId: string,
   authType: AuthType,
-  kv: KVNamespace | undefined,
+  deviceGuard: DurableObjectNamespace | undefined,
   ip?: string,
   now = Date.now(),
-): Promise<{ allowed: boolean; retryAfterSeconds?: number; reason?: string }> {
-  if (kv) {
-    return kvCheckAndRecordSourceVerification(kv, authType, deviceId, now, ip);
+): Promise<GuardRateVerdict> {
+  if (deviceGuard) {
+    return deviceGuard.get(deviceGuard.idFromName(deviceId)).checkAndRecordSourceVerification({ authType, ip, now });
   }
-  warnKVFallback();
-  return memoryCheckAndRecordSourceVerification(authType, deviceId, now, ip);
+  warnDeviceGuardFallback();
+  return coreCheckAndRecordSourceVerification(memoryStorageFor(deviceId), { authType, ip, now });
 }
 
-// throttle-and-record a generation attempt in one operation. Called
-// once per /v1/complete request, up front, before upstream work — so the
-// attempt is counted whether it later succeeds OR fails. Replaces the split
-// "checkRateLimit (early) + recordUsage (only on success)" accounting for the
-// completion path. Returns the throttle verdict; the caller 429s when blocked.
-export async function checkAndRecordAttempt(
+// ---------------------------------------------------------------------------
+// The atomic /v1/complete gate — replaces the retired checkAndRecordAttempt
+// + enterActiveRequest/leaveActiveRequest + handler.ts's idempotency Map.
+// ---------------------------------------------------------------------------
+
+export interface BeginCompletionRequestParams {
+  authType: AuthType;
+  ip?: string;
+  adminBypass: boolean;
+  requestId?: string;
+  bodyHash?: string;
+  now?: number;
+}
+
+export async function beginRequest(
   deviceId: string,
-  authType: AuthType,
-  kv: KVNamespace | undefined,
-  ip?: string,
-  now = Date.now(),
-): Promise<{ allowed: boolean; retryAfterSeconds?: number; reason?: string }> {
-  if (kv) {
-    return kvCheckAndRecordGeneration(kv, authType, deviceId, now, ip);
+  params: BeginCompletionRequestParams,
+  deviceGuard: DurableObjectNamespace | undefined,
+): Promise<BeginRequestResult> {
+  const input = { ...params, now: params.now ?? Date.now() };
+  if (deviceGuard) {
+    return deviceGuard.get(deviceGuard.idFromName(deviceId)).beginRequest(input);
   }
-  warnKVFallback();
-  return memoryCheckAndRecordGeneration(authType, deviceId, now, ip);
+  warnDeviceGuardFallback();
+  return coreBeginRequest(memoryStorageFor(deviceId), input);
 }
 
-// Concurrency tracking stays in-memory — it's per-isolate by design
-// (best-effort guard against double-clicks, not a security boundary).
-
-export function enterActiveRequest(deviceId: string): boolean {
-  const current = activeRequests.get(deviceId) ?? 0;
-  if (current >= 1) {
-    return false;
-  }
-  activeRequests.set(deviceId, current + 1);
-  return true;
+export interface CompleteCompletionRequestParams {
+  adminBypass: boolean;
+  requestId?: string;
+  response?: ProxyCompletionResponse;
+  // See device-guard-do.ts's CompleteRequestInput — only set (and only
+  // used) for the routing-failed 'not-attempted' finalize.
+  outcome?: CompleteRequestOutcome;
+  authType?: AuthType;
+  ip?: string;
+  now?: number;
 }
 
-export function leaveActiveRequest(deviceId: string) {
-  const current = activeRequests.get(deviceId) ?? 0;
-  if (current <= 1) {
-    activeRequests.delete(deviceId);
+export async function completeRequest(
+  deviceId: string,
+  params: CompleteCompletionRequestParams,
+  deviceGuard: DurableObjectNamespace | undefined,
+): Promise<void> {
+  if (deviceGuard) {
+    await deviceGuard.get(deviceGuard.idFromName(deviceId)).completeRequest(params);
     return;
   }
-  activeRequests.set(deviceId, current - 1);
+  warnDeviceGuardFallback();
+  coreCompleteRequest(memoryStorageFor(deviceId), params);
 }

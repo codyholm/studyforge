@@ -12,6 +12,14 @@ npm run dev
 
 Runs an Express server on `http://localhost:8787`.
 
+DO-backed accounting requires wrangler: the Express dev server (`src/env.ts`'s
+`readNodeEnv()`) has no `DEVICE_GUARD` binding, so local dev and any test that
+does not wire a fake namespace fall back to an in-memory, per-isolate
+implementation of the same accounting logic (`rate-limit.ts`'s
+`MemoryGuardStorage` fallback) — correct for a single local process, not
+strongly consistent across isolates. Use `npx wrangler dev` instead of
+`npm run dev` to exercise the real Durable Object locally.
+
 ## Cloudflare deploy
 
 ```bash
@@ -222,9 +230,10 @@ To read attempts vs successes from logs, count the structured
 `completion_usage` (status 200) and `completion_error` remain the per-outcome
 detail lines.
 
-The KV counters behind the attempt limiter are best-effort under concurrent
-isolates (an unsynchronized get-then-put); the chosen strongly-consistent
-replacement is a per-device Durable Object; see
+The attempt limiter, idempotency replay, and per-device concurrency guard are
+now backed by `DeviceGuardDO` — one SQLite-backed Durable Object per
+device, atomic and strongly consistent across isolates by construction (the
+prior KV get-then-put counters' race is retired, not just documented). See
 
 
 ## Debugging completion failures (safe tail workflow)

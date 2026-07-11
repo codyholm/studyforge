@@ -1,16 +1,60 @@
-export type AuthType = 'free' | 'credits' | 'byok';
+import type {
+  BeginRequestInput,
+  BeginRequestResult,
+  CompleteRequestInput,
+  GuardRateInput,
+  GuardRateVerdict,
+} from './device-guard-do.js';
 
-/** Minimal KV interface matching the Cloudflare Workers runtime. */
-export interface KVNamespace {
-  get(key: string, options?: { type?: 'text' }): Promise<string | null>;
-  put(key: string, value: string, options?: { expirationTtl?: number }): Promise<void>;
-  delete(key: string): Promise<void>;
-}
+export type AuthType = 'free' | 'credits' | 'byok';
 
 /** Minimal ExecutionContext interface matching the Cloudflare Workers runtime. */
 export interface ExecutionContext {
   waitUntil(promise: Promise<unknown>): void;
   passThroughOnException(): void;
+}
+
+// ---------------------------------------------------------------------------
+// Hand-rolled minimal Durable Object types — only what DeviceGuardDO's
+// caller and storage adapter use. Deliberately NOT @cloudflare/workers-types
+// (mirrors the KVNamespace pattern this replaces).
+// ---------------------------------------------------------------------------
+
+export interface SqlStorageCursor<T = Record<string, unknown>> {
+  toArray(): T[];
+  one(): T;
+}
+
+/** Minimal shape of `ctx.storage.sql` — synchronous, embedded SQLite. */
+export interface SqlStorage {
+  exec<T = Record<string, unknown>>(query: string, ...bindings: unknown[]): SqlStorageCursor<T>;
+}
+
+export interface DurableObjectStorage {
+  sql: SqlStorage;
+}
+
+/** Minimal shape of the `ctx` a Durable Object constructor receives. */
+export interface DurableObjectState {
+  storage: DurableObjectStorage;
+}
+
+export interface DurableObjectId {
+  toString(): string;
+}
+
+/** RPC surface exposed by DeviceGuardDO — only the methods callers invoke. */
+export interface DurableObjectStub {
+  beginRequest(input: BeginRequestInput): Promise<BeginRequestResult>;
+  completeRequest(input: CompleteRequestInput): Promise<void>;
+  checkRateLimit(input: GuardRateInput): Promise<GuardRateVerdict>;
+  recordUsage(input: GuardRateInput): Promise<void>;
+  checkAndRecordSourceVerification(input: GuardRateInput): Promise<GuardRateVerdict>;
+}
+
+export interface DurableObjectNamespace {
+  idFromName(name: string): DurableObjectId;
+  get(id: DurableObjectId): DurableObjectStub;
 }
 
 export interface ProxyMessage {
@@ -138,5 +182,8 @@ export interface ProxyEnv {
   // Same DSN as the mobile app's EXPO_PUBLIC_SENTRY_DSN. Set out-of-band via
   // `wrangler secret put SENTRY_DSN`. When unset, Sentry emission is a no-op.
   SENTRY_DSN?: string;
-  RATE_LIMIT?: KVNamespace;
+  // SQLite-backed Durable Object, one instance per device, providing
+  // atomic concurrency/idempotency/quota accounting. Absent in local Express
+  // dev (no wrangler runtime) — see rate-limit.ts's in-memory fallback.
+  DEVICE_GUARD?: DurableObjectNamespace;
 }

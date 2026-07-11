@@ -17,6 +17,7 @@ import * as rateLimit from '../rate-limit.js';
 import * as dnsResolve from '../dns-resolve.js';
 import * as providers from '../providers.js';
 import type { ProxyCompletionRequest, ProxyEnv } from '../types.js';
+import { createFakeDeviceGuard, withFailingCompleteRequest } from './fake-device-guard.js';
 
 // A re-armable rendezvous used to deterministically park a completion inside
 // the transport (after it has claimed the idempotency key, before it resolves)
@@ -268,10 +269,12 @@ vi.mock('../transports/fetch.js', () => ({
 vi.mock('../rate-limit.js', () => ({
   checkRateLimit: vi.fn().mockResolvedValue({ allowed: true }),
   checkSourceVerificationRateLimit: vi.fn().mockResolvedValue({ allowed: true }),
-  // combined pre-upstream throttle + attempt record for /v1/complete.
-  checkAndRecordAttempt: vi.fn().mockResolvedValue({ allowed: true }),
-  enterActiveRequest: vi.fn().mockReturnValue(true),
-  leaveActiveRequest: vi.fn(),
+  // the atomic /v1/complete gate (DeviceGuardDO beginRequest/
+  // completeRequest RPC pair). Default 'ok' so most tests never think about
+  // accounting; tests that exercise gate behavior (idempotency replay,
+  // concurrency, quota) override these per-test — see useRealAccountingGate.
+  beginRequest: vi.fn().mockResolvedValue({ kind: 'ok' }),
+  completeRequest: vi.fn().mockResolvedValue(undefined),
   recordUsage: vi.fn(),
 }));
 
@@ -381,6 +384,24 @@ const defaultEnv: ProxyEnv = {
   SYNTHETIC_API_KEY: 'proxy-key',
 };
 
+/**
+ * `../rate-limit.js` is mocked wholesale for the file (see top-level
+ * vi.mock) so the vast majority of tests never think about accounting state.
+ * Tests that need to exercise REAL gate behavior (idempotency replay,
+ * concurrency, quota) call this to make beginRequest/completeRequest forward
+ * to the REAL rate-limit.ts implementation, then pass the returned env (with
+ * a fresh, test-scoped fake DEVICE_GUARD) to handleProxyRequest. The fake
+ * guard is created fresh per call, so there is no cross-test state leakage —
+ * unlike the shared 'test-device' id, which would otherwise pollute a
+ * module-level in-memory fallback across tests.
+ */
+async function useRealAccountingGate(envOverrides: Partial<ProxyEnv> = {}): Promise<ProxyEnv> {
+  const actual = await vi.importActual<typeof import('../rate-limit.js')>('../rate-limit.js');
+  vi.mocked(rateLimit.beginRequest).mockImplementation(actual.beginRequest);
+  vi.mocked(rateLimit.completeRequest).mockImplementation(actual.completeRequest);
+  return { ...defaultEnv, ...envOverrides, DEVICE_GUARD: createFakeDeviceGuard() };
+}
+
 function readableWords(count: number): string {
   return Array.from({ length: count }, (_, index) => `verification-word-${index}`).join(' ');
 }
@@ -440,8 +461,11 @@ describe('handleProxyRequest', () => {
     vi.clearAllMocks();
     vi.mocked(rateLimit.checkRateLimit).mockResolvedValue({ allowed: true });
     vi.mocked(rateLimit.checkSourceVerificationRateLimit).mockResolvedValue({ allowed: true });
-    vi.mocked(rateLimit.checkAndRecordAttempt).mockResolvedValue({ allowed: true });
-    vi.mocked(rateLimit.enterActiveRequest).mockReturnValue(true);
+    // clearAllMocks() clears call history but NOT a mockImplementation set by
+    // a previous test (e.g. useRealAccountingGate) — reassert the canned
+    // default every test so real-gate overrides never leak across tests.
+    vi.mocked(rateLimit.beginRequest).mockResolvedValue({ kind: 'ok' });
+    vi.mocked(rateLimit.completeRequest).mockResolvedValue(undefined);
     vi.mocked(dnsResolve.resolveHostIps).mockResolvedValue([]);
   });
 
@@ -540,7 +564,7 @@ describe('handleProxyRequest', () => {
       await expect(res.json()).resolves.toEqual({ error: 'Malformed payload' });
       expect(rateLimit.checkRateLimit).toHaveBeenCalledWith('test-device', 'byok', undefined, undefined);
       expect(rateLimit.recordUsage).not.toHaveBeenCalled();
-      expect(rateLimit.enterActiveRequest).not.toHaveBeenCalled();
+      expect(rateLimit.beginRequest).not.toHaveBeenCalled();
     });
 
     it('returns 413 when the completion request exceeds the shared body budget', async () => {
@@ -2071,10 +2095,14 @@ describe('handleProxyRequest', () => {
       expect(res.status).toBe(200);
       expect(body.content).toBe('synthetic response');
       expect(body.usage).toEqual({ inputTokens: 10, outputTokens: 20 });
-      // the completion path now counts the attempt up front via
-      // checkAndRecordAttempt (one timing) rather than recordUsage-on-success.
+      // the completion path counts the attempt up front via the
+      // atomic beginRequest gate (one timing) rather than recordUsage-on-success.
       expect(rateLimit.checkRateLimit).toHaveBeenCalledWith('test-device', 'byok', undefined, undefined);
-      expect(rateLimit.checkAndRecordAttempt).toHaveBeenCalledWith('test-device', 'byok', undefined, undefined);
+      expect(rateLimit.beginRequest).toHaveBeenCalledWith(
+        'test-device',
+        expect.objectContaining({ authType: 'byok', adminBypass: false, requestId: 'netdiag-test-valid' }),
+        undefined,
+      );
       expect(rateLimit.recordUsage).not.toHaveBeenCalled();
 
       const usageCall = logSpy.mock.calls.find(([payload]) =>
@@ -2647,6 +2675,12 @@ describe('handleProxyRequest', () => {
   // per-isolate replay behavior so the attempt-accounting rework around the
   // try/catch cannot silently regress it.
   // -----------------------------------------------------------------------
+  // these drive the REAL beginRequest/completeRequest gate (via
+  // useRealAccountingGate + a fresh fake DEVICE_GUARD) rather than the
+  // file's wholesale rate-limit.js mock — the whole point is to observe
+  // genuine sequential state across two real handleProxyRequest calls,
+  // which device-guard-do.test.ts's unit-level coverage cannot substitute
+  // for at the handler-integration layer.
   describe('idempotency replay', () => {
     function completionBody(modelId = 'claude-sonnet') {
       return {
@@ -2657,24 +2691,26 @@ describe('handleProxyRequest', () => {
     }
 
     it('replays a completed request (200) for a repeated request id + identical body', async () => {
+      const env = await useRealAccountingGate();
       const headers = { 'X-Request-ID': 'idem-cached-200' };
       const body = completionBody();
 
-      const first = await handleProxyRequest(createRequest({ headers, body }), defaultEnv);
+      const first = await handleProxyRequest(createRequest({ headers, body }), env);
       expect(first.status).toBe(200);
 
-      const second = await handleProxyRequest(createRequest({ headers, body }), defaultEnv);
+      const second = await handleProxyRequest(createRequest({ headers, body }), env);
       expect(second.status).toBe(200);
       const secondBody = await second.json() as Record<string, unknown>;
       expect(secondBody.content).toBe('mock response');
     });
 
     it('returns 409 for a repeated request id with a different body', async () => {
+      const env = await useRealAccountingGate();
       const headers = { 'X-Request-ID': 'idem-conflict-409' };
 
       const first = await handleProxyRequest(
         createRequest({ headers, body: completionBody() }),
-        defaultEnv,
+        env,
       );
       expect(first.status).toBe(200);
 
@@ -2687,7 +2723,7 @@ describe('handleProxyRequest', () => {
             request: { messages: [{ role: 'user', content: 'DIFFERENT payload' }] },
           },
         }),
-        defaultEnv,
+        env,
       );
       expect(second.status).toBe(409);
       const secondBody = await second.json() as Record<string, unknown>;
@@ -2695,16 +2731,20 @@ describe('handleProxyRequest', () => {
     });
 
     it('returns 202 while a request with the same id is still in progress', async () => {
+      const env = await useRealAccountingGate();
       const headers = { 'X-Request-ID': 'idem-inprogress-202' };
       const body = completionBody('hang-until-released');
 
       hang.arm();
-      const inFlight = handleProxyRequest(createRequest({ headers, body }), defaultEnv);
+      const inFlight = handleProxyRequest(createRequest({ headers, body }), env);
       // Wait until the first request has claimed the idempotency key and parked
       // in the (mocked) transport.
       await hang.reachedPromise;
 
-      const concurrent = await handleProxyRequest(createRequest({ headers, body }), defaultEnv);
+      // SAME requestId as the in-flight request — the slot-occupant carve-out
+      // (device-guard-do.ts coreBeginRequest) lets this fall through to the
+      // idempotency gate instead of a generic slot-busy 429.
+      const concurrent = await handleProxyRequest(createRequest({ headers, body }), env);
       expect(concurrent.status).toBe(202);
       const concurrentBody = await concurrent.json() as Record<string, unknown>;
       expect(concurrentBody.status).toBe('in_progress');
@@ -2713,13 +2753,194 @@ describe('handleProxyRequest', () => {
       const settled = await inFlight;
       expect(settled.status).toBe(200);
     });
+
+    it('a DIFFERENT concurrent request for the same device gets slot-busy (429), not in-progress', async () => {
+      const env = await useRealAccountingGate();
+
+      hang.arm();
+      const inFlight = handleProxyRequest(
+        createRequest({ headers: { 'X-Request-ID': 'idem-slot-holder' }, body: completionBody('hang-until-released') }),
+        env,
+      );
+      await hang.reachedPromise;
+
+      const other = await handleProxyRequest(
+        createRequest({ headers: { 'X-Request-ID': 'idem-slot-other' }, body: completionBody() }),
+        env,
+      );
+      expect(other.status).toBe(429);
+      const otherBody = await other.json() as Record<string, unknown>;
+      expect(otherBody).toEqual({ error: 'Only one concurrent generation is allowed per device' });
+
+      hang.release();
+      await inFlight;
+    });
   });
 
   // -----------------------------------------------------------------------
-  // Attempt accounting. Every expensive attempt is counted at ONE
-  // timing (up front, in checkAndRecordAttempt) regardless of outcome, so
-  // failed-but-expensive upstream calls are no longer free to retry. Several of
-  // these are RED until the M2 funnel wiring lands.
+  // Gate-ordering regression: beginRequest's replay verdicts (cached/
+  // in-progress/conflict) must short-circuit with ZERO dependence on
+  // provider routing — a retry of an already-decided requestId gets its
+  // byte-compatible replay response even if routing would fail on THIS
+  // attempt (BYOK key dropped, env secret transiently unset).
+  // -----------------------------------------------------------------------
+  describe('replay verdicts are gated on the guard, not on routing', () => {
+    function fd4Body(modelId = 'claude-sonnet') {
+      return {
+        providerId: 'anthropic',
+        modelId,
+        request: { messages: [{ role: 'user', content: 'Hello' }] },
+      };
+    }
+
+    // These three prove the gate ordering by asserting resolveProviderRoute's call COUNT
+    // does not increase on the replay — under the pre-fix ordering (routing
+    // resolved unconditionally before beginRequest, every call) that count
+    // would have gone to 2, and a throwing mock would have turned the
+    // replay's 200/202/409 into a 500. This is strictly stronger proof than
+    // forcing the mock to throw would be, and avoids leaving a dangling
+    // mockImplementationOnce queued for a call that never happens (the
+    // whole point of this test) to leak into a later, unrelated test.
+    it('(a-1) a cached replay returns 200 without re-resolving provider routing', async () => {
+      const env = await useRealAccountingGate();
+      const headers = { 'X-Request-ID': 'fd4a-cached' };
+      const body = fd4Body();
+
+      const first = await handleProxyRequest(createRequest({ headers, body }), env);
+      expect(first.status).toBe(200);
+      expect(providers.resolveProviderRoute).toHaveBeenCalledTimes(1);
+
+      const replay = await handleProxyRequest(createRequest({ headers, body }), env);
+      expect(replay.status).toBe(200);
+      expect(providers.resolveProviderRoute).toHaveBeenCalledTimes(1);
+    });
+
+    it('(a-2) an in-progress replay returns 202 without re-resolving provider routing', async () => {
+      const env = await useRealAccountingGate();
+      const headers = { 'X-Request-ID': 'fd4a-inprogress' };
+      const body = fd4Body('hang-until-released');
+
+      hang.arm();
+      const inFlight = handleProxyRequest(createRequest({ headers, body }), env);
+      await hang.reachedPromise;
+      expect(providers.resolveProviderRoute).toHaveBeenCalledTimes(1);
+
+      const concurrent = await handleProxyRequest(createRequest({ headers, body }), env);
+      expect(concurrent.status).toBe(202);
+      expect(providers.resolveProviderRoute).toHaveBeenCalledTimes(1);
+
+      hang.release();
+      const settled = await inFlight;
+      expect(settled.status).toBe(200);
+    });
+
+    it('(a-3) a conflict (same requestId, different body) returns 409 without re-resolving provider routing', async () => {
+      const env = await useRealAccountingGate();
+      const headers = { 'X-Request-ID': 'fd4a-conflict' };
+
+      const first = await handleProxyRequest(createRequest({ headers, body: fd4Body() }), env);
+      expect(first.status).toBe(200);
+      expect(providers.resolveProviderRoute).toHaveBeenCalledTimes(1);
+
+      const conflict = await handleProxyRequest(
+        createRequest({
+          headers,
+          body: { providerId: 'anthropic', modelId: 'claude-sonnet', request: { messages: [{ role: 'user', content: 'DIFFERENT' }] } },
+        }),
+        env,
+      );
+      expect(conflict.status).toBe(409);
+      expect(providers.resolveProviderRoute).toHaveBeenCalledTimes(1);
+    });
+
+    it('(b) a fresh request whose routing throws refunds the quota, deletes the idempotency claim, and frees the slot', async () => {
+      const env = await useRealAccountingGate();
+      const headers = { 'X-Auth-Type': 'free', 'X-BYOK-Key': '', 'X-Request-ID': 'fd4b-retry' };
+      const body = fd4Body();
+
+      vi.mocked(providers.resolveProviderRoute).mockImplementationOnce(() => {
+        throw new Error('Missing ANTHROPIC_KEY for proxy-authenticated requests.');
+      });
+      const first = await handleProxyRequest(createRequest({ headers, body }), env);
+      expect(first.status).toBe(500);
+
+      // Routing now succeeds (default mock). The retry must run FRESH: no
+      // idempotency residue (a replay verdict would short-circuit before
+      // reaching routing/transport at all) and no slot held.
+      const retry = await handleProxyRequest(createRequest({ headers, body }), env);
+      expect(retry.status).toBe(200);
+
+      // The free tier's limit is 1/hour. A third, distinct request now
+      // correctly hits it — proving the RETRY (not the refunded, never-
+      // attempted first call) is what consumed the one slot in the window.
+      const third = await handleProxyRequest(
+        createRequest({ headers: { ...headers, 'X-Request-ID': 'fd4b-third' }, body }),
+        env,
+      );
+      expect(third.status).toBe(429);
+    });
+  });
+
+  // -----------------------------------------------------------------------
+  // Request-finalization regression: completeRequestOnce sets its one-shot guard
+  // BEFORE the completeRequest RPC resolves. Today, any RPC rejection lets
+  // the throw propagate into the outer catch, whose own completeRequestOnce
+  // call is a guaranteed no-op — a SUCCESSFUL generation is returned to the
+  // client as a 500. The fix makes the RPC leg resilient (one retry, then
+  // log-and-swallow) so a successful generation always returns its 200.
+  // -----------------------------------------------------------------------
+  describe('completeRequest finalize resilience', () => {
+    it('a completeRequest RPC rejection once still returns 200; the finalize lands on the internal retry', async () => {
+      const realGuard = await useRealAccountingGate();
+      const env = {
+        ...realGuard,
+        DEVICE_GUARD: withFailingCompleteRequest(realGuard.DEVICE_GUARD!, { deviceId: 'test-device', failTimes: 1 }),
+      };
+
+      const res = await handleProxyRequest(createRequest(), env);
+      expect(res.status).toBe(200);
+
+      // The finalize truly landed (not just swallowed) — the slot is free,
+      // so an immediate follow-up request succeeds rather than slot-busy.
+      const followUp = await handleProxyRequest(createRequest(), env);
+      expect(followUp.status).toBe(200);
+    });
+
+    it('a completeRequest RPC that always rejects still returns 200 and logs completion_finalize_error (device stays wedged until the stale-slot TTL — see device-guard-do.test.ts)', async () => {
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const realGuard = await useRealAccountingGate();
+      const env = {
+        ...realGuard,
+        DEVICE_GUARD: withFailingCompleteRequest(realGuard.DEVICE_GUARD!, { deviceId: 'test-device', failTimes: Infinity }),
+      };
+
+      const res = await handleProxyRequest(createRequest(), env);
+      expect(res.status).toBe(200);
+      const body = await res.json() as Record<string, unknown>;
+      expect(body).toMatchObject({ content: 'mock response' });
+
+      const finalizeErrorCalls = errorSpy.mock.calls.filter(([payload]) =>
+        typeof payload === 'object'
+        && payload !== null
+        && (payload as Record<string, unknown>).event === 'completion_finalize_error',
+      );
+      expect(finalizeErrorCalls).toHaveLength(1);
+      expect(finalizeErrorCalls[0][0]).toMatchObject({ deviceId: 'test-device', outcome: 'success' });
+
+      // The finalize never landed, so the slot is still held — a different
+      // (no-requestId) concurrent request for the same device is genuinely
+      // slot-busy. the stale-slot TTL (proven at the core level in
+      // device-guard-do.test.ts) is what eventually recovers the device.
+      const blocked = await handleProxyRequest(createRequest(), env);
+      expect(blocked.status).toBe(429);
+    });
+  });
+
+  // -----------------------------------------------------------------------
+  // Attempt accounting through the atomic gate. Every
+  // expensive attempt is counted at ONE timing (up front, in beginRequest)
+  // regardless of outcome, so failed-but-expensive upstream calls are no
+  // longer free to retry.
   // -----------------------------------------------------------------------
   describe('attempt accounting', () => {
     it('records an attempt for a FAILED structured completion', async () => {
@@ -2737,10 +2958,9 @@ describe('handleProxyRequest', () => {
       const res = await handleProxyRequest(req, defaultEnv);
       expect(res.status).toBe(500);
       // The attempt is charged even though the upstream call threw.
-      expect(rateLimit.checkAndRecordAttempt).toHaveBeenCalledWith(
+      expect(rateLimit.beginRequest).toHaveBeenCalledWith(
         'test-device',
-        'byok',
-        undefined,
+        expect.objectContaining({ authType: 'byok', adminBypass: false }),
         undefined,
       );
       // The success-only legacy record is never used on the completion path.
@@ -2765,10 +2985,9 @@ describe('handleProxyRequest', () => {
 
       const res = await handleProxyRequest(req, defaultEnv);
       expect(res.status).toBe(500);
-      expect(rateLimit.checkAndRecordAttempt).toHaveBeenCalledWith(
+      expect(rateLimit.beginRequest).toHaveBeenCalledWith(
         'test-device',
-        'byok',
-        undefined,
+        expect.objectContaining({ authType: 'byok', adminBypass: false }),
         undefined,
       );
     });
@@ -2777,7 +2996,7 @@ describe('handleProxyRequest', () => {
       vi.spyOn(console, 'log').mockImplementation(() => {});
       const res = await handleProxyRequest(createRequest(), defaultEnv);
       expect(res.status).toBe(200);
-      expect(rateLimit.checkAndRecordAttempt).toHaveBeenCalledTimes(1);
+      expect(rateLimit.beginRequest).toHaveBeenCalledTimes(1);
       expect(rateLimit.recordUsage).not.toHaveBeenCalled();
     });
 
@@ -2794,30 +3013,39 @@ describe('handleProxyRequest', () => {
       const res = await handleProxyRequest(req, defaultEnv);
       expect(res.status).toBe(200);
       expect(res.headers.get('Content-Type')).toBe('text/event-stream');
-      expect(rateLimit.checkAndRecordAttempt).toHaveBeenCalledWith(
+      expect(rateLimit.beginRequest).toHaveBeenCalledWith(
         'test-device',
-        'byok',
-        undefined,
+        expect.objectContaining({ authType: 'byok', adminBypass: false }),
         undefined,
       );
       // No eager legacy record — streaming and non-streaming share one timing.
       expect(rateLimit.recordUsage).not.toHaveBeenCalled();
     });
 
-    it('does NOT record an attempt when admin bypass matches', async () => {
+    it('calls beginRequest with adminBypass=true when admin bypass matches (quota/slot skipped inside the gate)', async () => {
       vi.spyOn(console, 'log').mockImplementation(() => {});
       const req = createRequest({ headers: { 'X-Admin-Bypass': 'debug-secret' } });
 
       const res = await handleProxyRequest(req, { ...defaultEnv, ADMIN_SECRET: 'debug-secret' });
       expect(res.status).toBe(200);
-      expect(rateLimit.checkAndRecordAttempt).not.toHaveBeenCalled();
+      // beginRequest is now ALWAYS called (unlike the retired
+      // checkAndRecordAttempt, which handler.ts skipped outright for
+      // bypass) — the adminBypass flag tells the gate itself to skip
+      // slot/quota while still handling idempotency. See
+      // device-guard-do.test.ts's "admin bypass" suite for the gate-level
+      // proof that quota/slot are genuinely untouched.
+      expect(rateLimit.beginRequest).toHaveBeenCalledWith(
+        'test-device',
+        expect.objectContaining({ adminBypass: true }),
+        undefined,
+      );
       expect(rateLimit.recordUsage).not.toHaveBeenCalled();
     });
 
     it('rejects with 429 BEFORE upstream work when the attempt throttle is exhausted', async () => {
       const completeSpy = vi.spyOn(VercelAITransport.prototype, 'complete');
-      vi.mocked(rateLimit.checkAndRecordAttempt).mockResolvedValueOnce({
-        allowed: false,
+      vi.mocked(rateLimit.beginRequest).mockResolvedValueOnce({
+        kind: 'quota-exceeded',
         reason: 'Hourly rate limit exceeded.',
         retryAfterSeconds: 99,
       });
@@ -2830,27 +3058,28 @@ describe('handleProxyRequest', () => {
       expect(body).toEqual({ error: 'Rate limited', details: 'Hourly rate limit exceeded.' });
       // The throttle rejects before ANY upstream provider work is spent.
       expect(completeSpy).not.toHaveBeenCalled();
-      // And the per-device concurrency slot is released, not leaked.
-      expect(rateLimit.leaveActiveRequest).toHaveBeenCalledWith('test-device');
+      // quota-exceeded means beginRequest committed NOTHING (no slot,
+      // no idempotency claim) — there is nothing to release, so unlike the
+      // retired leaveActiveRequest call, no completeRequest call happens.
+      expect(rateLimit.completeRequest).not.toHaveBeenCalled();
     });
 
-    it('releases the concurrency slot and 500s when the attempt record throws (no slot leak)', async () => {
+    it('500s when beginRequest itself throws, without attempting a cleanup call', async () => {
       vi.spyOn(console, 'error').mockImplementation(() => {});
       const completeSpy = vi.spyOn(VercelAITransport.prototype, 'complete');
-      // KV get/put rejection inside beginAttempt — the await sits outside the
-      // try/finally that releases the slot, so the handler must release it.
-      vi.mocked(rateLimit.checkAndRecordAttempt).mockRejectedValueOnce(new Error('KV put failed'));
+      vi.mocked(rateLimit.beginRequest).mockRejectedValueOnce(new Error('DO RPC failed'));
       const req = createRequest();
 
       const res = await handleProxyRequest(req, defaultEnv);
       expect(res.status).toBe(500);
       const body = await res.json() as Record<string, unknown>;
       expect(body).toEqual({ error: 'Rate limit accounting failed' });
-      // Slot was acquired, then released — a subsequent request for this device
-      // is not wedged at the concurrency guard.
-      expect(rateLimit.enterActiveRequest).toHaveBeenCalledWith('test-device');
-      expect(rateLimit.leaveActiveRequest).toHaveBeenCalledWith('test-device');
-      // No upstream work happened.
+      // Atomic-accounting regression: a thrown beginRequest
+      // gives no reliable signal about whether the DO committed a slot
+      // before the RPC failed. The handler deliberately does NOT call
+      // completeRequest here — doing so blindly could release a DIFFERENT
+      // concurrent request's legitimately-held slot for this device.
+      expect(rateLimit.completeRequest).not.toHaveBeenCalled();
       expect(completeSpy).not.toHaveBeenCalled();
     });
 
@@ -2898,14 +3127,24 @@ describe('handleProxyRequest', () => {
   });
 
   // -----------------------------------------------------------------------
-  // Local routing failures are NOT charged (the attempt-accounting contract). resolveProviderRoute
-  // throws locally for BYOK-without-key and missing-env-key configs with ZERO upstream
-  // work, so per Decision 3 ("only requests that reach transport.* upstream work count",
-  // For routing failures, the attempt must not be recorded, the per-device concurrency
-  // slot must be released, and no completion_attempt outcome line is logged. The wire
-  // response (status + body) stays byte-identical to today's generic 500. Cases (a)-(c)
-  // are RED until the M2 reorder moves resolveProviderRoute ahead of beginAttempt; (d)
-  // is the GREEN wire-shape baseline captured from current behavior.
+  // Local routing failures are NOT charged an ATTEMPT (the attempt-accounting contract).
+  // resolveProviderRoute throws locally for BYOK-without-key and
+  // missing-env-key configs with ZERO upstream work, so per Decision 3
+  // ("only requests that reach transport.* upstream work count",
+  // A routing failure emits no completion_attempt outcome line is logged.
+  // The wire response (status + body) stays byte-identical to today's
+  // generic 500.
+  //
+  // the gate-ordering correction (restored ordering): beginRequest now runs BEFORE
+  // resolveProviderRoute (the branch had briefly hoisted routing above the
+  // guard entirely — see the routing-failure correction, corrected here). A routing
+  // failure therefore DOES call beginRequest (which grants 'ok', since
+  // routing hasn't run yet) and DOES call completeRequest, but with the
+  // 'not-attempted' outcome : this atomically refunds the quota charge,
+  // deletes the idempotency claim, and releases the slot — the net
+  // observable effect (nothing charged, nothing attempted) is unchanged from
+  // before, but achieved via an explicit refund rather than by never
+  // touching the guard at all.
   // -----------------------------------------------------------------------
   describe('local routing failures are not charged (the attempt-accounting contract)', () => {
     function completionAttemptCalls(logSpy: ReturnType<typeof vi.spyOn>) {
@@ -2916,7 +3155,7 @@ describe('handleProxyRequest', () => {
       );
     }
 
-    it('(a) does NOT record an attempt when BYOK routing throws (missing key)', async () => {
+    it('(a) finalizes a not-attempted refund when BYOK routing throws (missing key)', async () => {
       vi.spyOn(console, 'error').mockImplementation(() => {});
       const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
       vi.mocked(providers.resolveProviderRoute).mockImplementationOnce(() => {
@@ -2925,15 +3164,21 @@ describe('handleProxyRequest', () => {
 
       const res = await handleProxyRequest(createRequest(), defaultEnv);
       expect(res.status).toBe(500);
-      // Zero upstream work reached — the attempt must NOT be recorded.
-      expect(rateLimit.checkAndRecordAttempt).not.toHaveBeenCalled();
-      // The concurrency slot acquired up front is released, not leaked.
-      expect(rateLimit.leaveActiveRequest).toHaveBeenCalledWith('test-device');
-      // No attempt exists → no completion_attempt outcome line.
+      // beginRequest runs before routing  and grants 'ok'; the throw
+      // then finalizes as 'not-attempted' rather than leaving the guard
+      // wedged with a charge for a request that never reached upstream.
+      expect(rateLimit.beginRequest).toHaveBeenCalledTimes(1);
+      expect(rateLimit.completeRequest).toHaveBeenCalledWith(
+        'test-device',
+        expect.objectContaining({ outcome: 'not-attempted' }),
+        undefined,
+      );
+      // No attempt exists → no completion_attempt outcome line (the
+      // not-attempted finalize bypasses completeRequestOnce/logCompletionAttempt).
       expect(completionAttemptCalls(logSpy)).toHaveLength(0);
     });
 
-    it('(b) does NOT record an attempt when the server env key is missing (authType=free)', async () => {
+    it('(b) finalizes a not-attempted refund when the server env key is missing (authType=free)', async () => {
       vi.spyOn(console, 'error').mockImplementation(() => {});
       const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
       vi.mocked(providers.resolveProviderRoute).mockImplementationOnce(() => {
@@ -2943,12 +3188,16 @@ describe('handleProxyRequest', () => {
       const req = createRequest({ headers: { 'X-Auth-Type': 'free', 'X-BYOK-Key': '' } });
       const res = await handleProxyRequest(req, defaultEnv);
       expect(res.status).toBe(500);
-      expect(rateLimit.checkAndRecordAttempt).not.toHaveBeenCalled();
-      expect(rateLimit.leaveActiveRequest).toHaveBeenCalledWith('test-device');
+      expect(rateLimit.beginRequest).toHaveBeenCalledTimes(1);
+      expect(rateLimit.completeRequest).toHaveBeenCalledWith(
+        'test-device',
+        expect.objectContaining({ outcome: 'not-attempted', authType: 'free' }),
+        undefined,
+      );
       expect(completionAttemptCalls(logSpy)).toHaveLength(0);
     });
 
-    it('(c) does NOT record an attempt when a STREAMING request fails routing', async () => {
+    it('(c) finalizes a not-attempted refund when a STREAMING request fails routing', async () => {
       vi.spyOn(console, 'error').mockImplementation(() => {});
       const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
       vi.mocked(providers.resolveProviderRoute).mockImplementationOnce(() => {
@@ -2965,8 +3214,12 @@ describe('handleProxyRequest', () => {
       });
       const res = await handleProxyRequest(req, defaultEnv);
       expect(res.status).toBe(500);
-      expect(rateLimit.checkAndRecordAttempt).not.toHaveBeenCalled();
-      expect(rateLimit.leaveActiveRequest).toHaveBeenCalledWith('test-device');
+      expect(rateLimit.beginRequest).toHaveBeenCalledTimes(1);
+      expect(rateLimit.completeRequest).toHaveBeenCalledWith(
+        'test-device',
+        expect.objectContaining({ outcome: 'not-attempted' }),
+        undefined,
+      );
       expect(completionAttemptCalls(logSpy)).toHaveLength(0);
     });
 
@@ -2998,7 +3251,7 @@ describe('handleProxyRequest', () => {
       expect(envBody).toEqual(byokBody);
     });
 
-    it('(e) admin bypass + routing throw → detailed 500, no attempt, no slot release', async () => {
+    it('(e) admin bypass + routing throw → detailed 500, guard finalizes not-attempted', async () => {
       vi.spyOn(console, 'error').mockImplementation(() => {});
       const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
       vi.mocked(providers.resolveProviderRoute).mockImplementationOnce(() => {
@@ -3016,11 +3269,18 @@ describe('handleProxyRequest', () => {
         details: 'Error | BYOK auth requires X-BYOK-Key header.',
         failureKind: 'unknown',
       });
-      // Bypass never records an attempt (and never reaches beginAttempt anyway).
-      expect(rateLimit.checkAndRecordAttempt).not.toHaveBeenCalled();
-      // Bypass skips enterActiveRequest, so the slot release is a no-op — never called.
-      expect(rateLimit.enterActiveRequest).not.toHaveBeenCalled();
-      expect(rateLimit.leaveActiveRequest).not.toHaveBeenCalled();
+      // beginRequest runs before routing regardless of bypass ; the
+      // throw finalizes as 'not-attempted'.
+      expect(rateLimit.beginRequest).toHaveBeenCalledWith(
+        'test-device',
+        expect.objectContaining({ adminBypass: true }),
+        undefined,
+      );
+      expect(rateLimit.completeRequest).toHaveBeenCalledWith(
+        'test-device',
+        expect.objectContaining({ adminBypass: true, outcome: 'not-attempted' }),
+        undefined,
+      );
       // No attempt exists → no completion_attempt outcome line.
       expect(completionAttemptCalls(logSpy)).toHaveLength(0);
     });

@@ -6,13 +6,13 @@ import {
   checkRateLimit,
   recordUsage,
   checkSourceVerificationRateLimit,
-  checkAndRecordAttempt,
+  beginRequest,
+  completeRequest,
 } from '../rate-limit.js';
-import { createFakeKV, createBarrier } from './fake-kv.js';
+import { createFakeDeviceGuard } from './fake-device-guard.js';
 
 // A fixed instant so window keys are deterministic across a test.
 const NOW = 1_700_000_000_000;
-const WINDOW = Math.floor(NOW / 3_600_000);
 
 /**
  * Pins the six hourly rate-limit thresholds directly. `handler.test.ts` fully
@@ -57,103 +57,116 @@ describe('rate-limit thresholds', () => {
 });
 
 /**
- * These drive the REAL rate-limit.ts logic through a fake KVNamespace (see
- * ./fake-kv.ts). handler.test.ts mocks this module wholesale, so this is the
- * only place the get-then-put accounting and its accepted concurrency race are
- * exercised end to end.
+ * These drive rate-limit.ts's real wrapper functions with NO DEVICE_GUARD
+ * binding — the in-memory fallback — proving the fallback threshold
+ * math and window accounting are correct. The atomic DO-path's gate
+ * ordering, quota atomicity, and idempotency are exercised in depth by
+ * device-guard-do.test.ts (the fallback reuses the SAME core* functions, so
+ * this file focuses on the wrapper contract, not re-deriving that coverage).
  */
-describe('KV-backed accounting (real logic, fake KV)', () => {
+describe('in-memory fallback accounting (no DEVICE_GUARD binding)', () => {
   it('checkRateLimit allows below the ceiling and blocks at it', async () => {
-    const kv = createFakeKV();
+    const deviceId = `device-${Math.random()}`;
 
-    const first = await checkRateLimit('device-a', 'free', kv, undefined, NOW);
+    const first = await checkRateLimit(deviceId, 'free', undefined, undefined, NOW);
     expect(first.allowed).toBe(true);
 
-    await recordUsage('device-a', 'free', kv, undefined, NOW);
+    await recordUsage(deviceId, 'free', undefined, undefined, NOW);
 
-    const second = await checkRateLimit('device-a', 'free', kv, undefined, NOW);
+    const second = await checkRateLimit(deviceId, 'free', undefined, undefined, NOW);
     expect(second.allowed).toBe(false);
     expect(second.reason).toBe('Free generation limit reached.');
     expect(second.retryAfterSeconds).toBeGreaterThan(0);
   });
 
-  it('recordUsage increments the per-window counter', async () => {
-    const kv = createFakeKV();
-    const key = `rl:byok:device-b:${WINDOW}`;
-
-    await recordUsage('device-b', 'byok', kv, undefined, NOW);
-    expect(kv.store.get(key)).toBe('1');
-
-    await recordUsage('device-b', 'byok', kv, undefined, NOW);
-    expect(kv.store.get(key)).toBe('2');
-  });
-
   it('checkSourceVerificationRateLimit records and blocks on its own tier', async () => {
-    const kv = createFakeKV();
+    const deviceId = `device-${Math.random()}`;
 
-    // free source-verification ceiling is 10 — the first call records, the
-    // eleventh is rejected.
     for (let i = 0; i < 10; i += 1) {
-      const result = await checkSourceVerificationRateLimit('device-c', 'free', kv, undefined, NOW);
+      const result = await checkSourceVerificationRateLimit(deviceId, 'free', undefined, undefined, NOW);
       expect(result.allowed).toBe(true);
     }
 
-    const blocked = await checkSourceVerificationRateLimit('device-c', 'free', kv, undefined, NOW);
+    const blocked = await checkSourceVerificationRateLimit(deviceId, 'free', undefined, undefined, NOW);
     expect(blocked.allowed).toBe(false);
     expect(blocked.reason).toBe('Source verification limit exceeded.');
   });
 
-  it('checkAndRecordAttempt records the attempt and reports allowed below the ceiling', async () => {
-    const kv = createFakeKV();
-    const key = `rl:byok:device-e:${WINDOW}`;
+  it('beginRequest/completeRequest run the full atomic gate against the fallback storage', async () => {
+    const deviceId = `device-${Math.random()}`;
 
-    const result = await checkAndRecordAttempt('device-e', 'byok', kv, undefined, NOW);
-    expect(result.allowed).toBe(true);
-    // The attempt is recorded up front (not deferred to success).
-    expect(kv.store.get(key)).toBe('1');
-    expect(kv.putCount).toBe(1);
+    const first = await beginRequest(
+      deviceId,
+      { authType: 'byok', adminBypass: false, requestId: 'req-1', bodyHash: 'hash-1', now: NOW },
+      undefined,
+    );
+    expect(first).toEqual({ kind: 'ok' });
+
+    const busy = await beginRequest(
+      deviceId,
+      { authType: 'byok', adminBypass: false, requestId: 'req-2', bodyHash: 'hash-2', now: NOW },
+      undefined,
+    );
+    expect(busy).toEqual({ kind: 'slot-busy' });
+
+    await completeRequest(deviceId, { adminBypass: false, requestId: 'req-1' }, undefined);
+
+    const afterRelease = await beginRequest(
+      deviceId,
+      { authType: 'byok', adminBypass: false, requestId: 'req-2', bodyHash: 'hash-2', now: NOW },
+      undefined,
+    );
+    expect(afterRelease).toEqual({ kind: 'ok' });
   });
+});
 
-  it('checkAndRecordAttempt throttles at the ceiling without over-recording', async () => {
-    const kv = createFakeKV();
+/**
+ * These drive the SAME wrapper functions against a fake DEVICE_GUARD
+ * namespace, proving the DO-path branch dispatches correctly (idFromName +
+ * get + the right RPC method) rather than re-deriving the DO's own gate
+ * logic, which device-guard-do.test.ts already covers directly.
+ */
+describe('DEVICE_GUARD-backed accounting (fake DO namespace)', () => {
+  it('checkRateLimit / recordUsage share the same per-device counter through the DO', async () => {
+    const guard = createFakeDeviceGuard();
+    const deviceId = 'device-do-a';
 
-    // free generation ceiling is 1: first attempt allowed + recorded, second blocked.
-    const first = await checkAndRecordAttempt('device-f', 'free', kv, undefined, NOW);
+    const first = await checkRateLimit(deviceId, 'free', guard, undefined, NOW);
     expect(first.allowed).toBe(true);
 
-    const second = await checkAndRecordAttempt('device-f', 'free', kv, undefined, NOW);
+    await recordUsage(deviceId, 'free', guard, undefined, NOW);
+
+    const second = await checkRateLimit(deviceId, 'free', guard, undefined, NOW);
     expect(second.allowed).toBe(false);
-    expect(second.reason).toBe('Free generation limit reached.');
-    expect(second.retryAfterSeconds).toBeGreaterThan(0);
-
-    // The blocked attempt did not bump the counter past the ceiling.
-    expect(kv.store.get(`rl:free:device-f:${WINDOW}`)).toBe('1');
   });
 
-  it('checkAndRecordAttempt shares the counter with checkRateLimit (a recorded attempt is later seen as blocked)', async () => {
-    const kv = createFakeKV();
+  it('two different devices do not share a counter', async () => {
+    const guard = createFakeDeviceGuard();
 
-    await checkAndRecordAttempt('device-g', 'free', kv, undefined, NOW);
-    // The early enforceRequestAccess check reads the same key and now blocks.
-    const check = await checkRateLimit('device-g', 'free', kv, undefined, NOW);
-    expect(check.allowed).toBe(false);
+    await recordUsage('device-do-b1', 'free', guard, undefined, NOW);
+    const other = await checkRateLimit('device-do-b2', 'free', guard, undefined, NOW);
+    expect(other.allowed).toBe(true);
   });
 
-  it('pins the ACCEPTED get-then-put race: concurrent records under-count', async () => {
-    // Force both records to finish their `get` before either `put`s. This is the
-    // best-effort behavior deliberately retained for the KV fallback;
-    // the atomic replacement is DeviceGuardDO.
-    const barrier = createBarrier(2);
-    const kv = createFakeKV({ onGet: () => barrier.wait() });
-    const key = `rl:byok:device-d:${WINDOW}`;
+  it('beginRequest/completeRequest round-trip through the DO stub', async () => {
+    const guard = createFakeDeviceGuard();
+    const deviceId = 'device-do-c';
 
-    await Promise.all([
-      recordUsage('device-d', 'byok', kv, undefined, NOW),
-      recordUsage('device-d', 'byok', kv, undefined, NOW),
-    ]);
+    const begun = await beginRequest(
+      deviceId,
+      { authType: 'byok', adminBypass: false, requestId: 'req-c1', bodyHash: 'hash-c1', now: NOW },
+      guard,
+    );
+    expect(begun).toEqual({ kind: 'ok' });
 
-    // Two increments landed but the counter only advanced by one — the lost
-    // write is the race. A strongly-consistent primitive would show '2'.
-    expect(kv.store.get(key)).toBe('1');
+    const response = { content: 'hi', usage: { inputTokens: 1, outputTokens: 1 } };
+    await completeRequest(deviceId, { adminBypass: false, requestId: 'req-c1', response }, guard);
+
+    const replay = await beginRequest(
+      deviceId,
+      { authType: 'byok', adminBypass: false, requestId: 'req-c1', bodyHash: 'hash-c1', now: NOW },
+      guard,
+    );
+    expect(replay).toEqual({ kind: 'replay-cached', response });
   });
 });

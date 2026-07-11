@@ -1,10 +1,11 @@
 import {
-  checkAndRecordAttempt,
+  beginRequest,
   checkRateLimit,
   checkSourceVerificationRateLimit,
-  enterActiveRequest,
-  leaveActiveRequest,
+  completeRequest,
   recordUsage,
+  type BeginRequestResult,
+  type CompleteCompletionRequestParams,
 } from './rate-limit.js';
 import { strFromU8, unzipSync } from 'fflate';
 import { isKnownProviderId, resolveProviderRoute, type ProviderRoute } from './providers.js';
@@ -30,16 +31,6 @@ import { HEADER_VALUE_MAX_CHARS, boundErrorMessage, sanitizeJsonSnippet } from '
 import { classifyCompletionFailure, type FailureKind } from './completion-failure.js';
 import { captureCompletionError } from './sentry.js';
 
-interface IdempotencyEntry {
-  hash: string;
-  expiresAt: number;
-  inProgress: boolean;
-  response?: ProxyCompletionResponse;
-}
-
-// Per-isolate on Cloudflare Workers — not shared across isolates.
-const idempotencyStore = new Map<string, IdempotencyEntry>();
-const IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_BODY_CHARS = AI_BUDGETS.proxyRequestBodyMaxChars;
 const MAX_BASE64_CHARS = 14_000_000;
 const MAX_FETCHED_RESPONSE_BYTES = 2 * 1024 * 1024;
@@ -64,14 +55,6 @@ const CORS_HEADERS: Record<string, string> = {
   'Access-Control-Allow-Methods': 'GET,POST,OPTIONS',
   'Access-Control-Allow-Headers': 'Content-Type,Authorization,X-Device-ID,X-Auth-Type,X-BYOK-Key,X-Request-ID,X-Admin-Bypass',
 };
-
-function cleanIdempotencyStore(now = Date.now()) {
-  for (const [key, entry] of idempotencyStore.entries()) {
-    if (entry.expiresAt <= now) {
-      idempotencyStore.delete(key);
-    }
-  }
-}
 
 function hashBody(text: string): string {
   let hash = 5381;
@@ -984,7 +967,7 @@ async function enforceRequestAccess(request: Request, env: ProxyEnv): Promise<Re
     };
   }
 
-  const rateCheck = await checkRateLimit(context.deviceId, context.authType, env.RATE_LIMIT, context.clientIp);
+  const rateCheck = await checkRateLimit(context.deviceId, context.authType, env.DEVICE_GUARD, context.clientIp);
   if (!rateCheck.allowed) {
     return json(
       429,
@@ -1033,7 +1016,7 @@ async function throttleSourceUtilityRequest(context: RequestContext, env: ProxyE
   const rateCheck = await checkSourceVerificationRateLimit(
     context.deviceId,
     context.authType,
-    env.RATE_LIMIT,
+    env.DEVICE_GUARD,
     context.clientIp,
   );
   if (!rateCheck.allowed) {
@@ -1055,43 +1038,66 @@ async function recordRequestUsage(context: RequestContext, env: ProxyEnv): Promi
     return;
   }
 
-  await recordUsage(context.deviceId, context.authType, env.RATE_LIMIT, context.clientIp);
+  await recordUsage(context.deviceId, context.authType, env.DEVICE_GUARD, context.clientIp);
 }
 
 type AttemptOutcome = 'success' | 'failure';
 
-// the /v1/complete accounting funnel. `beginAttempt` throttles AND
-// records the attempt up front (one timing, before upstream work) so a
-// failed-but-expensive attempt is counted just like a successful one.
-// `completeAttempt` records the OUTCOME distinctly so operators can read
-// "N attempts, M successes" from a single log key. All /v1/complete quota
-// writes flow through this pair; DeviceGuardDO (beginRequest/
-// completeRequest RPC) is the chosen atomic replacement for the internals
-//, so the shape is deliberately DO-ready.
-async function beginAttempt(
-  context: RequestContext,
-  env: ProxyEnv,
-): Promise<{ allowed: boolean; retryAfterSeconds?: number; reason?: string }> {
-  if (context.adminBypass) {
-    return { allowed: true };
-  }
-
-  return checkAndRecordAttempt(context.deviceId, context.authType, env.RATE_LIMIT, context.clientIp);
-}
-
-function completeAttempt(context: RequestContext, env: ProxyEnv, outcome: AttemptOutcome): void {
-  void env; // reserved for the DeviceGuardDO.completeRequest() integration.
+// Quota/idempotency/concurrency accounting for /v1/complete now
+// flows through rate-limit.ts's beginRequest/completeRequest (one atomic
+// DeviceGuardDO round trip —. This helper keeps
+// only the operator-facing "N attempts, M successes" log line, decoupled
+// from accounting itself; admin bypass skips it, matching the retired
+// completeAttempt's behavior.
+function logCompletionAttempt(context: RequestContext, outcome: AttemptOutcome): void {
   if (context.adminBypass) {
     return;
   }
 
-  // The attempt is already counted (beginAttempt); this only marks the outcome.
   console.log({
     event: 'completion_attempt',
     authType: context.authType,
     requestId: context.requestId,
     outcome,
   });
+}
+
+// completeRequest's RPC leg must never corrupt the
+// client-visible outcome. Today, completeRequestOnce sets its one-shot
+// guard BEFORE this RPC resolves — any rejection propagates the throw into
+// the outer catch, whose own completeRequestOnce call is then a guaranteed
+// no-op, so a SUCCESSFUL generation is returned to the client as a 500 and
+// the device is wedged (eternal 202 on that requestId, 429 for every new
+// one). This helper makes the RPC leg resilient instead: one internal
+// retry, then log loudly and SWALLOW. A successful generation must still
+// return its 200 payload even if finalization is lost — the slot heals via
+// the stale-slot TTL and the in-progress idempotency entry expires via its
+// own TTL. Shared by completeRequestOnce (success/failure) and the
+// routing-failure path's 'not-attempted' finalize so neither can
+// corrupt its caller's already-decided client response.
+async function finalizeCompleteRequestResilient(
+  deviceId: string,
+  params: CompleteCompletionRequestParams,
+  env: ProxyEnv,
+  logMeta: { outcome: string; requestId: string | undefined },
+): Promise<void> {
+  try {
+    await completeRequest(deviceId, params, env.DEVICE_GUARD);
+    return;
+  } catch {
+    try {
+      await completeRequest(deviceId, params, env.DEVICE_GUARD);
+      return;
+    } catch (error) {
+      console.error({
+        event: 'completion_finalize_error',
+        deviceId,
+        requestId: logMeta.requestId,
+        outcome: logMeta.outcome,
+        ...summarizeCompletionError(error),
+      });
+    }
+  }
 }
 
 function extractDocxText(bytes: Uint8Array): string {
@@ -1568,66 +1574,95 @@ export async function handleProxyRequest(
     return json(503, { error: 'Research stage is temporarily disabled' });
   }
 
-  const activeRequestEntered = context.adminBypass ? false : enterActiveRequest(deviceId);
-  const leaveActiveRequestIfNeeded = () => {
-    if (activeRequestEntered) {
-      leaveActiveRequest(deviceId);
-    }
-  };
-
-  if (!context.adminBypass && !activeRequestEntered) {
-    return json(429, {
-      error: 'Only one concurrent generation is allowed per device',
-    });
-  }
-
   const now = Date.now();
-  cleanIdempotencyStore(now);
-
-  const idempotencyKey = requestId ? `${deviceId}:${requestId}` : null;
   const bodyHash = hashBody(bodyText);
 
-  // Idempotency replay short-circuits (409 conflict / 202 in-progress / 200
-  // cached) run BEFORE the attempt is charged — a replayed or still-in-progress
-  // request is not a new upstream attempt and must not consume quota.
-  if (idempotencyKey) {
-    const existing = idempotencyStore.get(idempotencyKey);
-    if (existing) {
-      if (existing.hash !== bodyHash) {
-        leaveActiveRequestIfNeeded();
-        return json(409, { error: 'Idempotency key conflict for different payload' });
-      }
-
-      if (existing.inProgress) {
-        leaveActiveRequestIfNeeded();
-        return json(202, { status: 'in_progress' });
-      }
-
-      if (existing.response) {
-        leaveActiveRequestIfNeeded();
-        return json(200, existing.response);
-      }
-    }
+  // the gate-ordering correction (restored replay-before-routing): beginRequest runs
+  // BEFORE resolveProviderRoute. beginRequest's replay kinds (slot-busy,
+  // conflict, in-progress, cached) and its quota-exceeded verdict have ZERO
+  // dependence on provider routing and must short-circuit with the SAME
+  // response regardless of whether routing would succeed on THIS attempt —
+  // this is what the earlier code did (routing resolved after slot +
+  // idempotency, before quota) and what the attempt-accounting contract requires ("only
+  // requests that reach transport.* upstream work count",
+  // The branch briefly hoisted routing above
+  // beginRequest entirely, which broke a retry's byte-compatible replay
+  // verdict whenever routing happened to fail on the retry (BYOK key
+  // dropped, env secret transiently unset) — see the routing-failure correction.
+  //
+  // Routing now resolves ONLY in the 'ok' branch below. A routing throw
+  // there finalizes via the 'not-attempted' outcome , which atomically
+  // refunds the quota charge beginRequest just made, deletes the
+  // idempotency claim, and releases the slot — so a corrected retry of the
+  // same requestId runs fresh rather than replaying a stale verdict, and no
+  // attempt is ever recorded for a request that never reached upstream.
+  let gate: BeginRequestResult;
+  try {
+    gate = await beginRequest(
+      deviceId,
+      {
+        authType,
+        ip: context.clientIp,
+        adminBypass: Boolean(context.adminBypass),
+        requestId,
+        bodyHash,
+        now,
+      },
+      env.DEVICE_GUARD,
+    );
+  } catch (error) {
+    console.error({
+      event: 'attempt_accounting_error',
+      authType,
+      requestId,
+      ...summarizeCompletionError(error),
+    });
+    return json(500, { error: 'Rate limit accounting failed' });
   }
 
-  // the attempt-accounting contract (Decision 3: "only requests that reach transport.* upstream
-  // work count"): resolve provider routing BEFORE the attempt
-  // is charged. resolveProviderRoute is the sole local-throw surface between here and
-  // the first transport.* call — it throws with ZERO upstream work for a BYOK request
-  // without X-BYOK-Key or a proxy-auth provider whose env key is unset. Charging those
-  // would burn the caller's hourly attempt on a request that never left the Worker.
-  //
-  // This throw path mirrors beginAttempt's slot-leak guard below: the concurrency slot
-  // is already held, so we release it and return the SAME 500 + log the upstream catch
-  // emits for this error class (via logCompletionError/completionErrorPayload). It runs
-  // BEFORE beginAttempt, so NO attempt is recorded and — because the idempotency
-  // inProgress claim is written only after beginAttempt succeeds — NO idempotency entry
-  // is left behind. markOutcome/completeAttempt do NOT run (there is no attempt yet).
+  switch (gate.kind) {
+    case 'slot-busy':
+      return json(429, {
+        error: 'Only one concurrent generation is allowed per device',
+      });
+    case 'replay-conflict':
+      return json(409, { error: 'Idempotency key conflict for different payload' });
+    case 'replay-in-progress':
+      return json(202, { status: 'in_progress' });
+    case 'replay-cached':
+      return json(200, gate.response);
+    case 'quota-exceeded':
+      return json(
+        429,
+        { error: 'Rate limited', details: gate.reason },
+        gate.retryAfterSeconds ? { 'Retry-After': String(gate.retryAfterSeconds) } : undefined,
+      );
+    case 'ok':
+      break;
+  }
+
+  // resolveProviderRoute is the sole local-throw surface between here and
+  // the first transport.* call — it throws with ZERO upstream work for a
+  // BYOK request without X-BYOK-Key or a proxy-auth provider whose env key
+  // is unset. beginRequest already committed above , so a throw here
+  // must finalize as 'not-attempted' rather than leave the guard wedged.
   let providerRoute: ProviderRoute;
   try {
     providerRoute = resolveProviderRoute(payload.providerId, authType, byokKey, env);
   } catch (error) {
-    leaveActiveRequestIfNeeded();
+    await finalizeCompleteRequestResilient(
+      deviceId,
+      {
+        adminBypass: Boolean(context.adminBypass),
+        requestId,
+        outcome: 'not-attempted',
+        authType,
+        ip: context.clientIp,
+        now,
+      },
+      env,
+      { outcome: 'not-attempted', requestId },
+    );
     const summary = logCompletionError({
       error,
       payload,
@@ -1641,62 +1676,40 @@ export async function handleProxyRequest(
     return json(500, completionErrorPayload(summary, Boolean(context.adminBypass), requestId));
   }
 
-  // throttle + record this attempt up front, before any upstream work,
-  // so a failed-but-expensive attempt counts exactly like a successful one.
-  // This is the single accounting timing for /v1/complete (streaming and
-  // non-streaming alike) — no eager-vs-post-success split.
-  //
-  // This await sits BETWEEN enterActiveRequest (slot acquired) and the try
-  // whose finally releases it, so a KV rejection here must release the slot
-  // itself — otherwise the per-device concurrency slot leaks and the device is
-  // wedged at 429 until the isolate recycles.
-  let attempt: { allowed: boolean; retryAfterSeconds?: number; reason?: string };
-  try {
-    attempt = await beginAttempt(context, env);
-  } catch (error) {
-    leaveActiveRequestIfNeeded();
-    console.error({
-      event: 'attempt_accounting_error',
-      authType,
-      requestId,
-      ...summarizeCompletionError(error),
-    });
-    return json(500, { error: 'Rate limit accounting failed' });
-  }
-  if (!attempt.allowed) {
-    leaveActiveRequestIfNeeded();
-    return json(
-      429,
-      { error: 'Rate limited', details: attempt.reason },
-      attempt.retryAfterSeconds ? { 'Retry-After': String(attempt.retryAfterSeconds) } : undefined,
-    );
-  }
-
-  if (idempotencyKey) {
-    idempotencyStore.set(idempotencyKey, {
-      hash: bodyHash,
-      expiresAt: now + IDEMPOTENCY_TTL_MS,
-      inProgress: true,
-    });
-  }
-
   let streamingResponse = false;
 
-  // One outcome marker per request: a completion may only be logged success
-  // OR failure, never both. Guards the non-streaming success→post-success-throw
-  // path (where the catch would otherwise also fire) and the streaming path.
+  // One outcome marker per request: a completion may only be finalized success
+  // OR failure, never both. Guards the non-streaming success->post-success-throw
+  // path (where the catch would otherwise also fire) and the streaming path's
+  // multiple exit points. completeRequestOnce also finalizes the DeviceGuardDO
+  // side (idempotency entry + concurrency slot) in the SAME call — replacing the
+  // earlier code's separate leaveActiveRequest/idempotencyStore.set/cleanupStream
+  // call sites, which are no longer needed: DeviceGuardDO's completeRequest is
+  // itself idempotent, so a redundant call here is a safe no-op.
+  //
+  // the request-finalization correction: the guard is set BEFORE the finalize RPC resolves
+  // (so the non-streaming success->catch path's redundant call is still a
+  // no-op), but the RPC leg itself goes through finalizeCompleteRequestResilient
+  // so a rejection can never propagate into the caller — an already-decided
+  // 200/streaming response must never be corrupted into a 500 by a lost finalize.
   let attemptOutcomeMarked = false;
-  const markOutcome = (outcome: AttemptOutcome) => {
+  const completeRequestOnce = async (outcome: AttemptOutcome, response?: ProxyCompletionResponse): Promise<void> => {
     if (attemptOutcomeMarked) {
       return;
     }
     attemptOutcomeMarked = true;
-    completeAttempt(context, env, outcome);
+    logCompletionAttempt(context, outcome);
+    await finalizeCompleteRequestResilient(
+      deviceId,
+      { adminBypass: Boolean(context.adminBypass), requestId, response },
+      env,
+      { outcome, requestId },
+    );
   };
 
   try {
-    // providerRoute was resolved before beginAttempt — routing failures
-    // are local and must not consume an attempt, so they are handled above.
+    // beginRequest ran before routing — a routing failure is handled
+    // above via the 'not-attempted' finalize and never reaches this point.
     const transport = selectTransport(env);
     const transportReq = toTransportRequest(payload, providerRoute);
 
@@ -1723,32 +1736,21 @@ export async function handleProxyRequest(
       };
     } else if (payload.stream) {
       // Streaming — convert transport stream to SSE format.
-      // Keep idempotency inProgress=true and active-request held until
-      // the stream finishes, so concurrent requests get 202 / rejected.
-      // The attempt was already counted up front by beginAttempt —
-      // no eager record here; only the outcome is marked when the stream ends.
+      // Keep the idempotency claim in-progress and the concurrency slot held
+      // until the stream finishes, so concurrent requests still see the
+      // in-progress/busy gate kinds. The attempt was already counted up
+      // front by beginRequest — no eager record here; only the outcome is
+      // finalized when the stream ends.
 
       const stream = transport.stream(transportReq);
       const encoder = new TextEncoder();
-
-      const cleanupStream = () => {
-        if (idempotencyKey) {
-          idempotencyStore.set(idempotencyKey, {
-            hash: bodyHash,
-            expiresAt: now + IDEMPOTENCY_TTL_MS,
-            inProgress: false,
-          });
-        }
-        leaveActiveRequestIfNeeded();
-      };
 
       const readableStream = new ReadableStream({
         async pull(controller) {
           try {
             const { value, done } = await stream.next();
             if (done) {
-              markOutcome('success');
-              cleanupStream();
+              await completeRequestOnce('success');
               controller.close();
               return;
             }
@@ -1777,24 +1779,21 @@ export async function handleProxyRequest(
                   durationMs: Date.now() - completionStartedAt,
                 });
               }
-              markOutcome('success');
-              cleanupStream();
+              await completeRequestOnce('success');
               controller.close();
             }
           } catch (err) {
-            markOutcome('failure');
-            cleanupStream();
+            await completeRequestOnce('failure');
             controller.error(err);
           }
         },
-        cancel() {
-          markOutcome('failure');
-          cleanupStream();
+        async cancel() {
+          await completeRequestOnce('failure');
         },
       });
 
-      // The stream manages its own cleanup via cleanupStream().
-      // Signal the finally block to skip leaveActiveRequest.
+      // The stream manages its own finalization via completeRequestOnce().
+      // Signal the finally block to skip the non-streaming safety net below.
       streamingResponse = true;
       return new Response(readableStream, {
         status: 200,
@@ -1816,10 +1815,11 @@ export async function handleProxyRequest(
       };
     }
 
-    // Attempt already counted up front by beginAttempt; mark success.
-    // Marked BEFORE the post-success logging/idempotency writes so that if one
-    // of those throws, the catch's failure-mark is a no-op (single outcome).
-    markOutcome('success');
+    // Attempt already counted up front by beginRequest; mark success and cache
+    // the response for idempotent replay. Marked BEFORE the post-success
+    // logging so that if it throws, the catch's failure-mark is a no-op
+    // (single outcome, completeRequestOnce's own guard).
+    await completeRequestOnce('success', responsePayload);
     logCompletionUsage({
       payload,
       result: responseMetadata,
@@ -1830,29 +1830,13 @@ export async function handleProxyRequest(
       durationMs: Date.now() - completionStartedAt,
     });
 
-    if (idempotencyKey) {
-      idempotencyStore.set(idempotencyKey, {
-        hash: bodyHash,
-        expiresAt: now + IDEMPOTENCY_TTL_MS,
-        inProgress: false,
-        response: responsePayload,
-      });
-    }
-
     return json(200, responsePayload);
   } catch (error) {
-    if (idempotencyKey) {
-      const existing = idempotencyStore.get(idempotencyKey);
-      if (existing) {
-        existing.inProgress = false;
-        idempotencyStore.set(idempotencyKey, existing);
-      }
-    }
-
-    // The attempt was counted up front (beginAttempt); mark it a failure so the
-    // failed-but-expensive call is no longer free/invisible to accounting.
-    // No-op if the success path already marked it (post-success throw).
-    markOutcome('failure');
+    // The attempt was counted up front (beginRequest); mark it a failure so
+    // the failed-but-expensive call is no longer free/invisible to
+    // accounting. No-op if the success path already marked it (post-success
+    // throw).
+    await completeRequestOnce('failure');
 
     const summary = logCompletionError({
       error,
@@ -1866,8 +1850,12 @@ export async function handleProxyRequest(
     });
     return json(500, completionErrorPayload(summary, Boolean(context.adminBypass), requestId));
   } finally {
+    // Defensive safety net for the non-streaming path: completeRequestOnce is
+    // idempotent, so if the success/catch paths above already finalized this
+    // request, this is a no-op. Streaming's real finalization happens later,
+    // inside the ReadableStream callbacks (streamingResponse guards it here).
     if (!streamingResponse) {
-      leaveActiveRequestIfNeeded();
+      await completeRequestOnce('failure');
     }
   }
 }
