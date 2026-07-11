@@ -845,8 +845,10 @@ export async function handleProxyRequest(
     >;
 
     if (payload.structured && transport.generateStructured) {
-      // Structured output — use generateObject() via transport. The
-      // generation-time schema variant is deliberately stricter than the
+      // Structured output — the transport streams the upstream call
+      // through transport.generateStructured so bytes keep flowing and the
+      // CF origin-timeout can't fire. The generation-time schema variant is
+      // deliberately stricter than the
       // saved-course schema: sections must be KNOWN types only (no
       // UnknownSectionSchema arm) and meta.estimatedHours self-heals via
       // `.catch(1)` — the worker MUST match the schema the mobile generate

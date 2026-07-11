@@ -1,8 +1,10 @@
 import {
   generateText,
   streamText,
-  generateObject,
   zodSchema,
+  Output,
+  NoObjectGeneratedError,
+  APICallError,
   type LanguageModelUsage,
   type ToolSet,
 } from 'ai';
@@ -443,6 +445,56 @@ async function augmentSyntheticSearch(
   };
 }
 
+/**
+ * Repair-and-validate fully-buffered model text into a schema-valid object.
+ * streamText has no experimental_repairText hook, so the structured-output repair safety
+ * net (markdown fences, trailing commas) runs here, manually, before the Zod
+ * schema check. Returns a discriminated result so the single caller can throw
+ * one classified error for both the unparseable and schema-invalid cases.
+ */
+function parseStructuredObject<T>(
+  text: string,
+  schema: ZodSchema<T>,
+): { ok: true; value: T } | { ok: false; cause?: Error } {
+  const repaired = parseLlmJsonObject(text);
+  if (!repaired.ok) {
+    return { ok: false };
+  }
+
+  const parsed = schema.safeParse(repaired.value);
+  if (!parsed.success) {
+    return { ok: false, cause: parsed.error };
+  }
+
+  return { ok: true, value: parsed.data };
+}
+
+/**
+ * Turn a captured stream error into the error the handler should classify.
+ * The openai-compatible stream transform emits `{type:'error'}` parts and
+ * CONTINUES rather than throwing, so an upstream SSE failure never propagates
+ * out of `await result.text` on its own — we capture it via streamText's
+ * onError and re-raise it here once parsing has failed. Already-classified SDK
+ * errors (name starts with `AI_`) pass through untouched; upstream payloads
+ * (which arrive as a bare string) get wrapped in the real APICallError so the
+ * handler classifies them as `sdk-api-call-error`, exactly as the previous
+ * non-streaming generateObject() path did.
+ */
+function classifyStreamError(captured: unknown, upstreamUrl: string): Error {
+  if (captured instanceof Error && captured.name.startsWith('AI_')) {
+    return captured;
+  }
+
+  const message = captured instanceof Error ? captured.message : String(captured);
+  return new APICallError({
+    message,
+    url: upstreamUrl,
+    requestBodyValues: {},
+    isRetryable: false,
+    ...(captured instanceof Error ? { cause: captured } : {}),
+  });
+}
+
 export class VercelAITransport implements Transport {
   readonly name = 'vercel-ai';
   private readonly syntheticSearch: WebSearchAdapter;
@@ -522,7 +574,7 @@ export class VercelAITransport implements Transport {
     request: TransportRequest,
     schema: ZodSchema<T>,
   ): Promise<TransportResult> {
-    // Web search tools are incompatible with generateObject(). Structured
+    // Web search tools are incompatible with structured output. Structured
     // output is used for generation, not research, so no tools here.
     const model = getModel(request.providerId, request.apiKey, request.modelId, request.baseURL);
     const messages = appendToLastUserMessage(
@@ -531,37 +583,95 @@ export class VercelAITransport implements Transport {
       '\n',
     );
 
-    // One provider-agnostic generateObject() path for every provider. Native
-    // SDKs (anthropic/google/openai) emit their own strict-by-default
-    // structured output; the openai-compatible family (Synthetic today) emits
-    // STRICT `response_format: json_schema` via supportsStructuredOutputs (set
-    // in getModel()) + the paired providerOptions below — strict is what
-    // makes Synthetic's constrained decoder actually enforce the schema
-    // (session-6 probes, 2026-07-09; non-strict was only a suggestion).
-    // Repairable-but-near-valid model output (markdown fences, trailing
-    // commas) is retried through the shared JSON repair parser before the
-    // SDK gives up.
-    const result = await generateObject({
+    // Stream the upstream structured call instead of one silent non-streaming
+    // request. A non-streaming generateObject() is a single ~2-minute upstream
+    // read with no bytes on the wire, and the Cloudflare CDN in front of the
+    // upstream provider closes an idle origin response at ~100s — surfacing as
+    // HTTP 524. That is a worker/CDN origin-timeout, NOT a Synthetic limit
+    // (Synthetic itself streams for 60+ minutes). streamText drives
+    // `stream: true` on the wire so bytes keep flowing; we buffer-concat via
+    // `result.text` and parse once at the end.
+    //
+    // `Output.object` supplies the schema to the SDK, which — with
+    // supportsStructuredOutputs set in getModel() — emits
+    // `response_format: json_schema`; the paired compat providerOptions below
+    // keep that strict, which is what makes Synthetic's constrained decoder
+    // actually enforce the schema (session-6 probes, 2026-07-09; non-strict is
+    // only a suggestion).
+    //
+    // CPU note (honest): with `output: Output.object` the SDK wires an output
+    // transform into the base stream and runs parsePartialJson(cumulativeText)
+    // on EVERY delta during the `result.text` drain. Draining via `result.text`
+    // rather than partialOutputStream only avoids ADDING a second consumer — it
+    // does not avoid the per-delta parse. We keep Output.object regardless: it
+    // is what drives the strict `response_format: json_schema` constrained
+    // decoder (the alternatives lose that or use the deprecated streamObject),
+    // and the cost is bounded. workerd CPU headroom is proven by the deployed
+    // post-merge smoke — Gate 0 ran on the Node dev server, which proves
+    // streaming defeats the CF origin-timeout but says nothing about workerd's
+    // CPU budget.
+    //
+    // The openai-compatible stream transform emits upstream failures as
+    // `{type:'error'}` parts and CONTINUES rather than throwing, so a genuine
+    // upstream error would otherwise leave `result.text` resolving with partial
+    // text and misreport as no-object. Capture the first such error via onError
+    // and re-raise it (classified) only if parsing then fails.
+    let capturedStreamError: unknown;
+    const result = streamText({
       model,
       messages,
-      schema: zodSchema(schema),
+      output: Output.object({ schema: zodSchema(schema) }),
       maxOutputTokens: request.maxTokens,
       temperature: request.temperature,
       maxRetries: AI_SDK_MAX_RETRIES,
       timeout: { totalMs: AI_SDK_CALL_TIMEOUT_MS },
       providerOptions: compatStructuredOutputProviderOptions(request.providerId),
-      experimental_repairText: async ({ text }) => {
-        const repaired = parseLlmJsonObject(text);
-        return repaired.ok ? JSON.stringify(repaired.value) : null;
+      onError({ error }) {
+        if (capturedStreamError === undefined) {
+          capturedStreamError = error;
+        }
       },
     });
 
-    return {
-      content: JSON.stringify(result.object),
-      usage: mapUsage(result.usage),
-      finishReason: result.finishReason,
-      stepCount: 1,
-      toolCallCount: 0,
-    };
+    // Drain the stream via `result.text`; the SDK concatenates deltas into the
+    // full string. Stream-time upstream errors are captured by onError above
+    // (the transform does not throw them) and surface below only if parsing
+    // fails — keeping them inside the handler's try/catch reach.
+    const text = await result.text;
+    const usage = await result.totalUsage;
+    const finishReason = await result.finishReason;
+
+    // Parse-wins ordering: a schema-valid object is a successful generation even
+    // if a transient stream error part was captured — failing it would regress
+    // real successes.
+    const parsed = parseStructuredObject(text, schema);
+    if (parsed.ok) {
+      return {
+        content: JSON.stringify(parsed.value),
+        usage: mapUsage(usage),
+        finishReason,
+        stepCount: 1,
+        toolCallCount: 0,
+      };
+    }
+
+    // Parse failed with a captured upstream error → preserve its classification
+    // (e.g. `sdk-api-call-error`) rather than reporting no-object, matching the
+    // pre-streaming generateObject() taxonomy.
+    if (capturedStreamError !== undefined) {
+      throw classifyStreamError(capturedStreamError, request.baseURL ?? '');
+    }
+
+    // Genuine no-object case: unparseable or schema-invalid response, no
+    // upstream error. NoObjectGeneratedError → `sdk-no-object-generated`
+    // (completion-failure.ts keys on error.name), unchanged from before.
+    throw new NoObjectGeneratedError({
+      message: 'Structured generation did not produce a schema-valid object',
+      text,
+      response: await result.response,
+      usage,
+      finishReason,
+      ...(parsed.cause ? { cause: parsed.cause } : {}),
+    });
   }
 }

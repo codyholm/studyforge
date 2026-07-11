@@ -21,39 +21,91 @@ const mockAnthropicWebSearch = { type: 'provider-defined', name: 'anthropic-web-
 const mockGoogleSearch = { type: 'provider-defined', name: 'google-search' };
 
 // Mock the entire AI SDK
-vi.mock('ai', () => ({
-  generateText: vi.fn().mockImplementation(async (opts: Record<string, unknown>) => {
-    const toolCalls = opts.tools ? [{ toolName: 'web_search', toolCallId: 'tool-1' }] : [];
-    return {
-      text: 'sdk response',
-      usage: { inputTokens: 10, outputTokens: 20 },
-      totalUsage: { inputTokens: 15, outputTokens: 25 },
-      finishReason: 'stop',
-      toolCalls,
-      steps: [{ toolCalls }],
-      sources: opts.tools ? [
-        { sourceType: 'url', id: 'src-1', url: 'https://example.com', title: 'Example' },
-      ] : [],
-    };
-  }),
-  streamText: vi.fn().mockReturnValue({
-    textStream: (async function* () {
-      yield 'Hello';
-      yield ' World';
-    })(),
-    usage: Promise.resolve({ inputTokens: 5, outputTokens: 10 }),
-    totalUsage: Promise.resolve({ inputTokens: 7, outputTokens: 14 }),
-    finishReason: Promise.resolve('stop'),
-    toolCalls: Promise.resolve([]),
-    steps: Promise.resolve([{ toolCalls: [] }]),
-  }),
-  generateObject: vi.fn().mockResolvedValue({
-    object: { title: 'test', count: 42 },
-    usage: { inputTokens: 15, outputTokens: 25 },
-    finishReason: 'stop',
-  }),
-  zodSchema: vi.fn((s: unknown) => s),
-}));
+vi.mock('ai', () => {
+  // Duck-typed stand-in for the SDK's NoObjectGeneratedError. Only `name`
+  // matters to the handler classifier (completion-failure.ts keys on
+  // error.name === 'AI_NoObjectGeneratedError'); the metadata fields mirror the
+  // real constructor so generateStructured's failure path type-checks.
+  class NoObjectGeneratedError extends Error {
+    readonly text?: string;
+    readonly response?: unknown;
+    readonly usage?: unknown;
+    readonly finishReason?: unknown;
+    constructor(opts: {
+      message?: string;
+      cause?: Error;
+      text?: string;
+      response?: unknown;
+      usage?: unknown;
+      finishReason?: unknown;
+    }) {
+      super(opts.message, opts.cause ? { cause: opts.cause } : undefined);
+      this.name = 'AI_NoObjectGeneratedError';
+      this.text = opts.text;
+      this.response = opts.response;
+      this.usage = opts.usage;
+      this.finishReason = opts.finishReason;
+    }
+  }
+
+  // Duck-typed stand-in for the SDK's APICallError. The handler classifier keys
+  // on name === 'AI_APICallError' (→ sdk-api-call-error); the required fields
+  // mirror the real constructor so classifyStreamError type-checks.
+  class APICallError extends Error {
+    readonly url: string;
+    readonly requestBodyValues: unknown;
+    readonly isRetryable: boolean;
+    constructor(opts: {
+      message: string;
+      url: string;
+      requestBodyValues: unknown;
+      isRetryable?: boolean;
+      cause?: unknown;
+    }) {
+      super(opts.message, opts.cause ? { cause: opts.cause } : undefined);
+      this.name = 'AI_APICallError';
+      this.url = opts.url;
+      this.requestBodyValues = opts.requestBodyValues;
+      this.isRetryable = opts.isRetryable ?? false;
+    }
+  }
+
+  return {
+    generateText: vi.fn().mockImplementation(async (opts: Record<string, unknown>) => {
+      const toolCalls = opts.tools ? [{ toolName: 'web_search', toolCallId: 'tool-1' }] : [];
+      return {
+        text: 'sdk response',
+        usage: { inputTokens: 10, outputTokens: 20 },
+        totalUsage: { inputTokens: 15, outputTokens: 25 },
+        finishReason: 'stop',
+        toolCalls,
+        steps: [{ toolCalls }],
+        sources: opts.tools ? [
+          { sourceType: 'url', id: 'src-1', url: 'https://example.com', title: 'Example' },
+        ] : [],
+      };
+    }),
+    streamText: vi.fn().mockReturnValue({
+      textStream: (async function* () {
+        yield 'Hello';
+        yield ' World';
+      })(),
+      text: Promise.resolve('{"title":"test","count":42}'),
+      response: Promise.resolve({ id: 'resp-1' }),
+      usage: Promise.resolve({ inputTokens: 5, outputTokens: 10 }),
+      totalUsage: Promise.resolve({ inputTokens: 7, outputTokens: 14 }),
+      finishReason: Promise.resolve('stop'),
+      toolCalls: Promise.resolve([]),
+      steps: Promise.resolve([{ toolCalls: [] }]),
+    }),
+    // Output.object supplies the schema to streamText; the mock echoes the arg
+    // so tests can assert the `output` shape passed through.
+    Output: { object: vi.fn((opts: unknown) => opts) },
+    NoObjectGeneratedError,
+    APICallError,
+    zodSchema: vi.fn((s: unknown) => s),
+  };
+});
 
 vi.mock('@ai-sdk/anthropic', () => {
   const factory = Object.assign(
@@ -83,6 +135,26 @@ vi.mock('@ai-sdk/openai-compatible', () => ({
   createOpenAICompatible: vi.fn(() => (modelId: string) => ({ modelId, provider: 'compatible' })),
 }));
 
+// Build a streamText() result stand-in. `overrides` lets a test swap the
+// buffered `text` (what generateStructured repairs + schema-parses) or any
+// other promise-like field without redefining the whole shape.
+function streamTextResult(overrides: Record<string, unknown> = {}) {
+  return {
+    textStream: (async function* () {
+      yield 'Hello';
+      yield ' World';
+    })(),
+    text: Promise.resolve('{"title":"test","count":42}'),
+    response: Promise.resolve({ id: 'resp-1' }),
+    usage: Promise.resolve({ inputTokens: 5, outputTokens: 10 }),
+    totalUsage: Promise.resolve({ inputTokens: 7, outputTokens: 14 }),
+    finishReason: Promise.resolve('stop'),
+    toolCalls: Promise.resolve([]),
+    steps: Promise.resolve([{ toolCalls: [] }]),
+    ...overrides,
+  };
+}
+
 function createRequest(overrides: Partial<TransportRequest> = {}): TransportRequest {
   return {
     providerId: 'anthropic',
@@ -105,19 +177,12 @@ describe('VercelAITransport', () => {
 
   beforeEach(async () => {
     vi.clearAllMocks();
-    // Re-mock streamText per test since the generator is consumed
+    // Re-mock streamText per test since the generator (and the promise-like
+    // result fields) are consumed. generateStructured now also drives
+    // streamText, so the default result carries a schema-valid `text` and a
+    // `response` promise alongside the stream() fields.
     const ai = await import('ai');
-    (ai.streamText as ReturnType<typeof vi.fn>).mockReturnValue({
-      textStream: (async function* () {
-        yield 'Hello';
-        yield ' World';
-      })(),
-      usage: Promise.resolve({ inputTokens: 5, outputTokens: 10 }),
-      totalUsage: Promise.resolve({ inputTokens: 7, outputTokens: 14 }),
-      finishReason: Promise.resolve('stop'),
-      toolCalls: Promise.resolve([]),
-      steps: Promise.resolve([{ toolCalls: [] }]),
-    });
+    (ai.streamText as ReturnType<typeof vi.fn>).mockReturnValue(streamTextResult());
     const { VercelAITransport } = await import('../transports/vercel-ai.js');
     transport = new VercelAITransport();
   });
@@ -542,20 +607,26 @@ describe('VercelAITransport', () => {
   });
 
   describe('generateStructured()', () => {
-    it('calls generateObject and returns serialized result', async () => {
+    it('streams via streamText + Output.object and returns the serialized, schema-parsed object', async () => {
+      const { Output } = await import('ai');
       const { z } = await import('zod');
       const schema = z.object({ title: z.string(), count: z.number() });
 
       const result = await transport.generateStructured!(createRequest(), schema);
 
+      // Content is the schema-parsed object re-serialized; usage/finishReason
+      // come from the stream result's promises (totalUsage → mapUsage).
       expect(result.content).toBe('{"title":"test","count":42}');
-      expect(result.usage).toEqual({ inputTokens: 15, outputTokens: 25 });
+      expect(result.usage).toEqual({ inputTokens: 7, outputTokens: 14 });
+      expect(result.finishReason).toBe('stop');
       expect(result.stepCount).toBe(1);
       expect(result.toolCallCount).toBe(0);
+      // The schema is supplied through Output.object, not a bare `schema` param.
+      expect(Output.object).toHaveBeenCalledWith({ schema });
     });
 
-    it('does not pass tools to generateObject even when requested', async () => {
-      const { generateObject } = await import('ai');
+    it('passes the Output.object result as `output` to streamText and no tools', async () => {
+      const { streamText, Output } = await import('ai');
       const { z } = await import('zod');
       const schema = z.object({ title: z.string() });
 
@@ -563,18 +634,22 @@ describe('VercelAITransport', () => {
         tools: ['web_search'],
       }), schema);
 
-      const callArgs = (generateObject as ReturnType<typeof vi.fn>).mock.calls[0][0];
+      const outputArg = (Output.object as ReturnType<typeof vi.fn>).mock.results[0].value;
+      expect(streamText).toHaveBeenCalledWith(
+        expect.objectContaining({ output: outputArg }),
+      );
+      const callArgs = (streamText as ReturnType<typeof vi.fn>).mock.calls[0][0];
       expect(callArgs.tools).toBeUndefined();
     });
 
     it('disables SDK retries and uses an extended timeout for structured output', async () => {
-      const { generateObject } = await import('ai');
+      const { streamText } = await import('ai');
       const { z } = await import('zod');
       const schema = z.object({ title: z.string() });
 
       await transport.generateStructured!(createRequest(), schema);
 
-      expect(generateObject).toHaveBeenCalledWith(
+      expect(streamText).toHaveBeenCalledWith(
         expect.objectContaining({
           maxRetries: 0,
           timeout: { totalMs: AI_BUDGETS.requestTimeoutMs },
@@ -582,8 +657,8 @@ describe('VercelAITransport', () => {
       );
     });
 
-    it('routes Synthetic structured output through the unified generateObject path (generateText NOT called)', async () => {
-      const { generateObject, generateText } = await import('ai');
+    it('routes Synthetic structured output through streamText (generateText NOT called)', async () => {
+      const { streamText, generateText } = await import('ai');
       const { z } = await import('zod');
       const schema = z.object({ title: z.string() });
 
@@ -597,9 +672,8 @@ describe('VercelAITransport', () => {
       );
 
       expect(generateText).not.toHaveBeenCalled();
-      expect(generateObject).toHaveBeenCalledWith(
+      expect(streamText).toHaveBeenCalledWith(
         expect.objectContaining({
-          schema,
           maxOutputTokens: AI_BUDGETS.generationMaxTokens,
           maxRetries: 0,
           timeout: { totalMs: AI_BUDGETS.requestTimeoutMs },
@@ -648,10 +722,9 @@ describe('VercelAITransport', () => {
       // full 13k-char CourseSchema JSON schema, and under strict mode Synthetic's
       // constrained decoder actually ENFORCES structure (the session-5
       // assumption that "strict likely fails on optional fields" was wrong —
-      // non-strict is only a suggestion). OpenAI is the SDK whose strict mode
-      // does not tolerate `.optional()`/`.passthrough()`; we never hit that
-      // SDK on the compat path (Synthetic only).
-      const { generateObject } = await import('ai');
+      // non-strict is only a suggestion). Output.object supplies the schema; the
+      // strict compat providerOptions are what make the decoder enforce it.
+      const { streamText } = await import('ai');
       const { z } = await import('zod');
       const schema = z.object({ title: z.string() });
 
@@ -663,27 +736,28 @@ describe('VercelAITransport', () => {
         schema,
       );
 
-      expect(generateObject).toHaveBeenCalledWith(
+      expect(streamText).toHaveBeenCalledWith(
         expect.objectContaining({
           providerOptions: { synthetic: { strictJsonSchema: true } },
         }),
       );
 
-      (generateObject as ReturnType<typeof vi.fn>).mockClear();
+      (streamText as ReturnType<typeof vi.fn>).mockClear();
+      (streamText as ReturnType<typeof vi.fn>).mockReturnValue(streamTextResult());
 
       await transport.generateStructured!(
         createRequest({ providerId: 'anthropic', modelId: 'claude-sonnet' }),
         schema,
       );
 
-      const anthropicCallArgs = (generateObject as ReturnType<typeof vi.fn>).mock.calls[0][0] as {
+      const anthropicCallArgs = (streamText as ReturnType<typeof vi.fn>).mock.calls[0][0] as {
         providerOptions?: unknown;
       };
       expect(anthropicCallArgs.providerOptions).toBeUndefined();
     });
 
     it('appends the structured size budget to the last user message for every provider (uniform, not Synthetic-only)', async () => {
-      const { generateObject } = await import('ai');
+      const { streamText } = await import('ai');
       const { z } = await import('zod');
       const schema = z.object({ title: z.string() });
 
@@ -695,50 +769,142 @@ describe('VercelAITransport', () => {
         schema,
       );
 
-      const syntheticCallArgs = (generateObject as ReturnType<typeof vi.fn>).mock.calls[0][0] as {
+      const syntheticCallArgs = (streamText as ReturnType<typeof vi.fn>).mock.calls[0][0] as {
         messages: Array<{ role: string; content: string }>;
       };
       expect(syntheticCallArgs.messages.at(-1)?.content).toContain('## Production Size Budget');
       expect(syntheticCallArgs.messages.at(-1)?.content).toContain('Generate 10 to 12 quiz questions total');
 
-      (generateObject as ReturnType<typeof vi.fn>).mockClear();
+      (streamText as ReturnType<typeof vi.fn>).mockClear();
+      (streamText as ReturnType<typeof vi.fn>).mockReturnValue(streamTextResult());
 
       await transport.generateStructured!(
         createRequest({ providerId: 'anthropic', modelId: 'claude-sonnet' }),
         schema,
       );
 
-      const anthropicCallArgs = (generateObject as ReturnType<typeof vi.fn>).mock.calls[0][0] as {
+      const anthropicCallArgs = (streamText as ReturnType<typeof vi.fn>).mock.calls[0][0] as {
         messages: Array<{ role: string; content: string }>;
       };
       expect(anthropicCallArgs.messages.at(-1)?.content).toContain('## Production Size Budget');
     });
 
-    it('provides experimental_repairText that repairs fenced/trailing-comma JSON and returns null for unparseable prose', async () => {
-      const { generateObject } = await import('ai');
+    it('repairs fenced/trailing-comma buffered text through the shared JSON parser before schema.parse', async () => {
+      const ai = await import('ai');
       const { z } = await import('zod');
       const schema = z.object({ title: z.string() });
 
-      await transport.generateStructured!(createRequest(), schema);
-
-      const callArgs = (generateObject as ReturnType<typeof vi.fn>).mock.calls[0][0] as {
-        experimental_repairText?: (options: { text: string }) => Promise<string | null>;
-      };
-      expect(callArgs.experimental_repairText).toEqual(expect.any(Function));
-
-      const repair = callArgs.experimental_repairText!;
-
-      await expect(repair({ text: '```json\n{"title":"t"}\n```' })).resolves.toBe(
-        '{"title":"t"}',
+      // streamText has no experimental_repairText hook; the repair now runs on
+      // the fully-buffered `result.text` inside generateStructured.
+      (ai.streamText as ReturnType<typeof vi.fn>).mockReturnValue(
+        streamTextResult({ text: Promise.resolve('```json\n{"title":"t",}\n```') }),
       );
-      await expect(repair({ text: '{"title":"t",}' })).resolves.toBe('{"title":"t"}');
-      await expect(
-        repair({ text: 'the model refused and wrote prose instead of any JSON' }),
-      ).resolves.toBeNull();
+
+      const result = await transport.generateStructured!(createRequest(), schema);
+      expect(result.content).toBe('{"title":"t"}');
     });
 
-    it('uses generateObject for non-Synthetic structured output', async () => {
-      const { generateObject } = await import('ai');
+    it('throws a sdk-no-object-generated-classified error when the buffered text is unparseable prose', async () => {
+      const ai = await import('ai');
+      const { z } = await import('zod');
+      const schema = z.object({ title: z.string() });
+
+      (ai.streamText as ReturnType<typeof vi.fn>).mockReturnValue(
+        streamTextResult({
+          text: Promise.resolve('the model refused and wrote prose instead of any JSON'),
+        }),
+      );
+
+      const error = await transport.generateStructured!(createRequest(), schema).catch((e) => e);
+      // The handler classifier keys on error.name to bucket this as
+      // `sdk-no-object-generated`, matching the previous generateObject path.
+      expect(error).toBeInstanceOf(Error);
+      expect(error.name).toBe('AI_NoObjectGeneratedError');
+    });
+
+    it('throws a sdk-no-object-generated-classified error when the parsed JSON fails the schema', async () => {
+      const ai = await import('ai');
+      const { z } = await import('zod');
+      const schema = z.object({ title: z.string() });
+
+      // Valid JSON, but `title` is a number → schema.safeParse fails.
+      (ai.streamText as ReturnType<typeof vi.fn>).mockReturnValue(
+        streamTextResult({ text: Promise.resolve('{"title":123}') }),
+      );
+
+      const error = await transport.generateStructured!(createRequest(), schema).catch((e) => e);
+      expect(error).toBeInstanceOf(Error);
+      expect(error.name).toBe('AI_NoObjectGeneratedError');
+    });
+
+    it('re-raises a captured AI_-named stream error as-is when parsing then fails (upstream classification preserved)', async () => {
+      const ai = await import('ai');
+      const { z } = await import('zod');
+      const schema = z.object({ title: z.string() });
+
+      // The compat transport surfaces upstream failures through onError, not by
+      // throwing; result.text still resolves (with partial/broken text).
+      const upstream = new ai.APICallError({
+        message: 'upstream 502 bad gateway',
+        url: 'https://api.synthetic.new/openai/v1',
+        requestBodyValues: {},
+      });
+      (ai.streamText as ReturnType<typeof vi.fn>).mockImplementation(
+        (opts: { onError?: (event: { error: unknown }) => void }) => {
+          opts.onError?.({ error: upstream });
+          return streamTextResult({ text: Promise.resolve('partial broken {json') });
+        },
+      );
+
+      const error = await transport.generateStructured!(createRequest(), schema).catch((e) => e);
+      // Already-classified AI_ error passes through untouched → sdk-api-call-error.
+      expect(error).toBe(upstream);
+      expect(error.name).toBe('AI_APICallError');
+    });
+
+    it('wraps a captured string stream error in the real APICallError when parsing then fails', async () => {
+      const ai = await import('ai');
+      const { z } = await import('zod');
+      const schema = z.object({ title: z.string() });
+
+      // Upstream SSE error payloads arrive as a bare string (chunk.value.error.message).
+      (ai.streamText as ReturnType<typeof vi.fn>).mockImplementation(
+        (opts: { onError?: (event: { error: unknown }) => void }) => {
+          opts.onError?.({ error: 'synthetic upstream error: rate limited' });
+          return streamTextResult({ text: Promise.resolve('not json at all') });
+        },
+      );
+
+      const error = await transport.generateStructured!(
+        createRequest({ baseURL: 'https://api.synthetic.new/openai/v1' }),
+        schema,
+      ).catch((e) => e);
+      expect(error.name).toBe('AI_APICallError');
+      expect(error.message).toContain('rate limited');
+      expect(error.url).toBe('https://api.synthetic.new/openai/v1');
+    });
+
+    it('returns success when a stream error was captured but the buffered text is schema-valid (parse-wins)', async () => {
+      const ai = await import('ai');
+      const { z } = await import('zod');
+      const schema = z.object({ title: z.string() });
+
+      // A transient error part that did not prevent a schema-valid object is a
+      // successful generation — failing it would regress real successes.
+      (ai.streamText as ReturnType<typeof vi.fn>).mockImplementation(
+        (opts: { onError?: (event: { error: unknown }) => void }) => {
+          opts.onError?.({ error: 'transient error part' });
+          return streamTextResult({ text: Promise.resolve('{"title":"ok"}') });
+        },
+      );
+
+      const result = await transport.generateStructured!(createRequest(), schema);
+      expect(result.content).toBe('{"title":"ok"}');
+      expect(result.finishReason).toBe('stop');
+    });
+
+    it('streams for non-Synthetic structured output too', async () => {
+      const { streamText } = await import('ai');
       const { z } = await import('zod');
       const schema = z.object({ title: z.string() });
 
@@ -751,7 +917,7 @@ describe('VercelAITransport', () => {
         schema,
       );
 
-      expect(generateObject).toHaveBeenCalledWith(
+      expect(streamText).toHaveBeenCalledWith(
         expect.objectContaining({
           maxOutputTokens: AI_BUDGETS.generationMaxTokens,
         }),
