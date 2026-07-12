@@ -4,21 +4,40 @@ Thin proxy for routing StudyForge generation requests to model providers.
 
 ## Local dev
 
+Two local dev paths, not runtime-equivalent — pick based on what you're testing.
+
 ```bash
 cd workers/ai-proxy
 npm install
 npm run dev
 ```
 
-Runs an Express server on `http://localhost:8787`.
+`npm run dev` runs an Express server on `http://localhost:8787` (the `tsx
+src/server.ts` Node shim). It is a convenience shim only: no workerd, no
+Durable Objects, no CPU-time limits, no `cloudflare:workers` module — the
+Express dev server (`src/env.ts`'s `readNodeEnv()`) has no `DEVICE_GUARD`
+binding, so local dev and any test that does not wire a fake namespace fall
+back to an in-memory, per-isolate implementation of the same accounting logic
+(`rate-limit.ts`'s `MemoryGuardStorage` fallback) — correct for a
+single local process, not strongly consistent across isolates.
 
-DO-backed accounting requires wrangler: the Express dev server (`src/env.ts`'s
-`readNodeEnv()`) has no `DEVICE_GUARD` binding, so local dev and any test that
-does not wire a fake namespace fall back to an in-memory, per-isolate
-implementation of the same accounting logic (`rate-limit.ts`'s
-`MemoryGuardStorage` fallback) — correct for a single local process, not
-strongly consistent across isolates. Use `npx wrangler dev` instead of
-`npm run dev` to exercise the real Durable Object locally.
+```bash
+cp .dev.vars.example .dev.vars   # fill in real values; wrangler dev does not read shell env
+npm run dev:cf                  # or: npm run dev:remote (wrangler dev --remote)
+```
+
+`npm run dev:cf` runs the real workerd runtime via `wrangler dev`, including
+the SQLite-backed `DeviceGuardDO`. these failures were workerd-only
+contracts invisible to vitest and the Node shim — a working local `wrangler
+dev` boot is the way to catch that class of bug before it reaches production.
+Honesty line: the Free-plan ~10ms CPU limit is **not** enforced by local
+`wrangler dev`, so the structured-streaming CPU failure mode still needs a deployed smoke; local
+dev proves routing/DO/binding wiring, not CPU budget.
+
+Other worker scripts: `npm run dry-run` (`wrangler deploy --dry-run`, never a
+real deploy), `npm run tail` (`wrangler tail`), `npm run types` (`wrangler
+types`, regenerates the gitignored `worker-configuration.d.ts` — not
+committed,.
 
 ## Cloudflare deploy
 

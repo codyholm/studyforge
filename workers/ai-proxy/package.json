@@ -5,9 +5,14 @@
   "type": "module",
   "scripts": {
     "dev": "tsx src/server.ts",
+    "dev:cf": "wrangler dev",
+    "dev:remote": "wrangler dev --remote",
     "build": "tsc --noEmit",
     "test": "vitest run",
-    "deploy": "wrangler deploy"
+    "deploy": "wrangler deploy",
+    "dry-run": "wrangler deploy --dry-run",
+    "tail": "wrangler tail",
+    "types": "wrangler types"
   },
   "dependencies": {
     "@ai-sdk/anthropic": "^3.0.50",
@@ -24,6 +29,6 @@
     "tsx": "^4.20.5",
     "typescript": "^5.9.2",
     "vitest": "^4.0.18",
-    "wrangler": "^4.47.2"
+    "wrangler": "^4.110.0"
   }
 }

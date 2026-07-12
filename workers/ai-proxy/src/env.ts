@@ -18,5 +18,7 @@ export function readNodeEnv(): ProxyEnv {
     PROXY_DISABLE_RESEARCH: process.env.PROXY_DISABLE_RESEARCH,
     TRANSPORT_OVERRIDE: process.env.TRANSPORT_OVERRIDE,
     APP_SECRET: process.env.APP_SECRET,
+    ADMIN_SECRET: process.env.ADMIN_SECRET,
+    SENTRY_DSN: process.env.SENTRY_DSN,
   };
 }

@@ -1,0 +1,49 @@
+# Local secrets for `wrangler dev`. Copy to `.dev.vars` and fill in
+# real values; `wrangler dev` reads `.dev.vars` directly — it does NOT read
+# your shell environment (unlike the `npm run dev` Node shim, which uses
+# process.env via readNodeEnv()). `.dev.vars` is gitignored; never commit it.
+
+# Proxy-side provider keys (server holds these; mobile never sees them).
+# The matching *_BASE_URL vars are left commented out with no value: each
+# provider's DEFAULT_*_BASE_URL constant in src/providers.ts is the single
+# source of truth for the correct path when unset (e.g. the OpenAI-compatible
+# `/openai` segment Synthetic and Google need). Uncomment and set a real URL
+# only to deliberately point at a different host — a stale copy here would
+# silently override the working default and break requests, as it did before.
+SYNTHETIC_API_KEY=sk-placeholder-synthetic
+# SYNTHETIC_BASE_URL=
+ANTHROPIC_KEY=sk-placeholder-anthropic
+# ANTHROPIC_BASE_URL=
+GOOGLE_KEY=placeholder-google-key
+# GOOGLE_BASE_URL=
+OPENAI_KEY=sk-placeholder-openai
+# OPENAI_BASE_URL=
+
+# Debug/override switches (unset = normal production behavior).
+# Disables the streaming response path even when the client requests it.
+PROXY_DISABLE_STREAMING=false
+# Disables the research pipeline stage.
+PROXY_DISABLE_RESEARCH=false
+# Forces the dev-only fetch transport instead of the Vercel AI SDK transport.
+TRANSPORT_OVERRIDE=
+
+# App identifier expected as `Authorization: Bearer <APP_SECRET>`. A value
+# bundled in a distributed client is extractable, so this is a coarse filter
+# against drive-by traffic rather than proof of installation or credits.
+# Ships with a placeholder here so you remember this var exists. Blank it out
+# (APP_SECRET=) for no-auth local dev — an unset APP_SECRET is what skips the
+# check (fail-closed: a set placeholder just gets you 401s). To exercise the
+# real auth path instead, set a real value and send
+# `Authorization: Bearer <value>` on your requests.
+APP_SECRET=placeholder-app-secret
+
+# Shared secret for the `X-Admin-Bypass` header — skips rate limiting and
+# usage accounting for authorized debug requests (handler/auth.ts). Fail-OPEN
+# semantics: ANY non-empty value enables the bypass check, so this ships
+# blank rather than as a placeholder — set a real value only to deliberately
+# exercise the bypass path locally.
+ADMIN_SECRET=
+
+# Same DSN as the mobile app's EXPO_PUBLIC_SENTRY_DSN. When unset, worker-side
+# Sentry emission is a no-op.
+SENTRY_DSN=
