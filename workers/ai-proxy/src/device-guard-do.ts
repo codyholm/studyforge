@@ -12,6 +12,25 @@
 // SAME `core*` functions against an in-memory `GuardStorage`, so the fallback
 // and the real DO share one accounting implementation.
 
+// workerd resolves `cloudflare:workers`; plain Node (the Express dev server
+// via tsx) cannot load the scheme at all. Node only imports this module for
+// the core functions and MemoryGuardStorage (the local-dev fallback) — the DO
+// class is never INSTANTIATED outside workerd — so a no-op base is safe
+// there. Static `import` would crash the dev server at startup
+// (ERR_UNSUPPORTED_ESM_URL_SCHEME); this is the one place a dynamic import
+// with fallback is the honest shape. Vitest aliases the specifier to a stub.
+const { DurableObject } = await import('cloudflare:workers').catch(
+  () =>
+    ({
+      DurableObject: class {
+        constructor(_ctx: unknown, _env: unknown) {
+          void _ctx;
+          void _env;
+        }
+      },
+    }) as typeof import('cloudflare:workers'),
+);
+
 import type { AuthType, DurableObjectState, ProxyCompletionResponse, ProxyEnv, SqlStorage } from './types.js';
 
 export type GuardScope = 'generation' | 'source-verify';
@@ -545,17 +564,18 @@ export class SqlGuardStorage implements GuardStorage {
 }
 
 // ---------------------------------------------------------------------------
-// The Durable Object class. No `cloudflare:workers` import and no
-// `@cloudflare/workers-types` dependency — a plain class with a
-// `constructor(ctx, env)` is a complete, RPC-capable Durable Object; wrangler
-// resolves it by `class_name` (wrangler.toml) against this module's exports.
+// workerd only enables RPC on classes that
+// `extends DurableObject` from `cloudflare:workers` — a plain class deploys
+// fine but every RPC call throws at runtime ("does not support RPC").
+// The module is workerd-only, so tests alias it to a stub (vitest.config.ts)
+// and its type surface is declared in cloudflare-workers.d.ts.
 // ---------------------------------------------------------------------------
 
-export class DeviceGuardDO {
+export class DeviceGuardDO extends DurableObject {
   private readonly storage: GuardStorage;
 
   constructor(ctx: DurableObjectState, env: ProxyEnv) {
-    void env; // unused — DeviceGuardDO's state lives entirely in ctx.storage.
+    super(ctx, env);
     this.storage = new SqlGuardStorage(ctx.storage.sql);
   }
 
