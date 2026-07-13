@@ -4,6 +4,7 @@ import { captureCompletionError } from '../sentry.js';
 import type {
   AuthType,
   ExecutionContext,
+  GenerationOperationContext,
   ProxyCompletionRequest,
   ProxyEnv,
 } from '../types.js';
@@ -23,11 +24,31 @@ export interface CompletionErrorSummary {
   responseBodySnippet?: string;
   /** RetryError only: number of nested per-attempt errors (count, never content). */
   retryAttempts?: number;
-  /** RetryError only: one-level, fully-redacted summary of `.lastError`. */
+  /** RetryError only: one-level bounded summary; retained telemetry omits its message content. */
   lastError?: CompletionErrorSummary;
   /** NoObjectGeneratedError only: length of the raw failed model output, never its content. */
   textChars?: number;
 }
+
+type ContentSafeCompletionErrorFields = Pick<
+  CompletionErrorSummary,
+  | 'failureKind'
+  | 'errorName'
+  | 'statusCode'
+  | 'code'
+  | 'type'
+  | 'isRetryable'
+  | 'upstreamUrlHost'
+  | 'upstreamUrlPath'
+  | 'upstreamResponseHeaders'
+  | 'responseBodySnippet'
+  | 'retryAttempts'
+  | 'textChars'
+>;
+
+type CompletionErrorLogFields = ContentSafeCompletionErrorFields & {
+  lastError?: ContentSafeCompletionErrorFields;
+};
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
@@ -132,10 +153,11 @@ export function summarizeCompletionError(error: unknown): CompletionErrorSummary
 }
 
 /**
- * Build a structurally-safe summary of a completion failure. `errorMessage` is
- * ALWAYS bounded via `boundErrorMessage`, so no unbounded provider text can reach
- * logs or client payloads regardless of what the error carries. `allowDrillDown`
- * gates the one-level RetryError `.lastError` recursion so the summary is bounded.
+ * Build the bounded completion summary used by client/admin error construction.
+ * `errorMessage` remains available for that compatibility contract, but retained
+ * telemetry projects it out explicitly below because bounding does not make raw
+ * provider content safe to store. `allowDrillDown` gates the one-level RetryError
+ * `.lastError` recursion so the in-memory summary itself remains bounded.
  */
 function buildCompletionErrorSummary(error: unknown, allowDrillDown: boolean): CompletionErrorSummary {
   const record = isRecord(error) ? error : undefined;
@@ -185,7 +207,8 @@ function buildCompletionErrorSummary(error: unknown, allowDrillDown: boolean): C
   }
 
   // RetryError: surface the actionable nested detail without becoming opaque or
-  // unbounded — a count of attempts plus a one-level, fully-redacted lastError.
+  // unbounded — a count of attempts plus a one-level bounded lastError. The log
+  // projection below removes its content-bearing errorMessage before retention.
   if (failureKind === 'sdk-retry-error') {
     if (Array.isArray(record?.errors)) {
       summary.retryAttempts = record.errors.length;
@@ -196,6 +219,32 @@ function buildCompletionErrorSummary(error: unknown, allowDrillDown: boolean): C
   }
 
   return summary;
+}
+
+function contentSafeCompletionErrorFields(
+  summary: CompletionErrorSummary,
+): ContentSafeCompletionErrorFields {
+  return {
+    failureKind: summary.failureKind,
+    errorName: summary.errorName,
+    statusCode: summary.statusCode,
+    code: summary.code,
+    type: summary.type,
+    isRetryable: summary.isRetryable,
+    upstreamUrlHost: summary.upstreamUrlHost,
+    upstreamUrlPath: summary.upstreamUrlPath,
+    upstreamResponseHeaders: summary.upstreamResponseHeaders,
+    responseBodySnippet: summary.responseBodySnippet,
+    retryAttempts: summary.retryAttempts,
+    textChars: summary.textChars,
+  };
+}
+
+function completionErrorLogFields(summary: CompletionErrorSummary): CompletionErrorLogFields {
+  const fields = contentSafeCompletionErrorFields(summary);
+  return summary.lastError
+    ? { ...fields, lastError: contentSafeCompletionErrorFields(summary.lastError) }
+    : fields;
 }
 
 function clientErrorDetails(summary: CompletionErrorSummary): string {
@@ -241,7 +290,8 @@ export function completionErrorPayload(
 
 /**
  * Emit the structured `completion_error` log for a failed /v1/complete request
- * and return the bounded completion error summary used to build the client response.
+ * through an explicit content-safe allowlist, and return the complete bounded
+ * completion error summary used to build the client response.
  * Shared by the pre-attempt provider-routing guard (the attempt-accounting contract) and the
  * main upstream-failure catch so the two failure paths cannot drift in either the
  * log shape or the classifier they feed into `completionErrorPayload`.
@@ -251,6 +301,7 @@ export function logCompletionError(options: {
   payload: ProxyCompletionRequest;
   authType: AuthType;
   requestId: string | undefined;
+  operation?: GenerationOperationContext;
   bodyChars: number;
   durationMs: number;
   env: ProxyEnv;
@@ -258,6 +309,7 @@ export function logCompletionError(options: {
 }): CompletionErrorSummary {
   const summary = summarizeCompletionError(options.error);
   const stage = inferStage(options.payload) ?? 'unknown';
+  const operation = options.operation;
   console.error({
     event: 'completion_error',
     stage,
@@ -271,10 +323,21 @@ export function logCompletionError(options: {
     maxTokens: options.payload.request.maxTokens,
     bodyChars: options.bodyChars,
     durationMs: options.durationMs,
-    ...summary,
+    ...(operation
+      ? {
+          generationId: operation.generationId,
+          operationPhase: operation.phase,
+          ...(operation.phase === 'milestone' ? { milestoneId: operation.milestoneId } : {}),
+          operationOrdinal: operation.phase === 'planning'
+            ? operation.planningOrdinal
+            : operation.milestoneOrdinal,
+          operationAttempt: operation.attempt,
+        }
+      : {}),
+    ...completionErrorLogFields(summary),
   });
-  // Deliver the same bounded/redacted summary to Sentry, joined to the log line
-  // and the client payload by requestId. No-op when SENTRY_DSN is unset.
+  // Deliver the same bounded summary to Sentry, whose event builder applies its
+  // own explicit content-safe allowlist. No-op when SENTRY_DSN is unset.
   captureCompletionError({
     env: options.env,
     ctx: options.ctx,
@@ -284,6 +347,7 @@ export function logCompletionError(options: {
       stage,
       providerId: options.payload.providerId,
       modelId: options.payload.modelId,
+      ...(operation ? { operation } : {}),
     },
   });
   return summary;

@@ -667,6 +667,71 @@ describe('handleProxyRequest', () => {
       expect(rateLimit.recordUsage).not.toHaveBeenCalled();
     });
 
+    it('keeps normalized operation identity out of DeviceGuard inputs without changing accounting', async () => {
+      vi.spyOn(console, 'log').mockImplementation(() => {});
+      const requestId = 'request:accounting-boundary';
+      const req = createRequest({
+        headers: { 'X-Request-ID': requestId },
+        body: {
+          providerId: 'anthropic',
+          modelId: 'claude-sonnet',
+          request: {
+            messages: [{ role: 'user', content: 'Hello' }],
+            maxTokens: 100,
+          },
+          operation: {
+            phase: 'milestone',
+            generationId: 'generation.1',
+            requestId,
+            manifestHash: 'a'.repeat(64),
+            milestoneId: 'milestone:study-1',
+            milestoneOrdinal: 2,
+            milestoneCount: 5,
+            attempt: 1,
+            maxAttempts: 3,
+            courseId: 'course_1',
+          },
+        },
+      });
+
+      const res = await handleProxyRequest(req, defaultEnv);
+
+      expect(res.status).toBe(200);
+      expect(rateLimit.beginRequest).toHaveBeenCalledTimes(1);
+      expect(rateLimit.completeRequest).toHaveBeenCalledTimes(1);
+      expect(rateLimit.recordUsage).not.toHaveBeenCalled();
+
+      const beginInput = vi.mocked(rateLimit.beginRequest).mock.calls[0][1];
+      expect(Object.keys(beginInput).sort()).toEqual(
+        ['adminBypass', 'authType', 'bodyHash', 'ip', 'now', 'requestId'].sort(),
+      );
+      expect(beginInput).toMatchObject({
+        adminBypass: false,
+        authType: 'byok',
+        requestId,
+        bodyHash: expect.any(String),
+        now: expect.any(Number),
+      });
+
+      const completeInput = vi.mocked(rateLimit.completeRequest).mock.calls[0][1];
+      expect(Object.keys(completeInput).sort()).toEqual(
+        ['adminBypass', 'requestId', 'response'].sort(),
+      );
+      expect(completeInput).toMatchObject({
+        adminBypass: false,
+        requestId,
+        response: {
+          content: 'mock response',
+          usage: { inputTokens: 10, outputTokens: 20 },
+        },
+      });
+
+      const serializedGuardInputs = JSON.stringify({ beginInput, completeInput });
+      expect(serializedGuardInputs).not.toContain('generation.1');
+      expect(serializedGuardInputs).not.toContain('milestone:study-1');
+      expect(serializedGuardInputs).not.toContain('course_1');
+    });
+
     it('counts a STREAMING attempt up front at the same single timing', async () => {
       const req = createRequest({
         body: {

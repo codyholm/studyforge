@@ -1,6 +1,7 @@
 import { isKnownStage } from '../types.js';
 import type {
   AuthType,
+  GenerationOperationContext,
   ProxyCompletionRequest,
   SourceVerifyFailureReason,
   SourceVerifyRequest,
@@ -40,9 +41,19 @@ export function logCompletionUsage(options: {
   durationMs: number;
   bodyChars: number;
   requestId?: string;
+  operation?: GenerationOperationContext;
   status: number;
 }) {
-  const { payload, result, authType, durationMs, bodyChars, requestId, status } = options;
+  const {
+    payload,
+    result,
+    authType,
+    durationMs,
+    bodyChars,
+    requestId,
+    operation,
+    status,
+  } = options;
   const usage = result.usage;
   console.log({
     event: 'completion_usage',
@@ -52,6 +63,17 @@ export function logCompletionUsage(options: {
     modelId: payload.modelId,
     authType,
     requestId,
+    ...(operation
+      ? {
+          generationId: operation.generationId,
+          operationPhase: operation.phase,
+          ...(operation.phase === 'milestone' ? { milestoneId: operation.milestoneId } : {}),
+          operationOrdinal: operation.phase === 'planning'
+            ? operation.planningOrdinal
+            : operation.milestoneOrdinal,
+          operationAttempt: operation.attempt,
+        }
+      : {}),
     structured: Boolean(payload.structured),
     stream: Boolean(payload.stream),
     toolsRequested: payload.request.tools ?? [],

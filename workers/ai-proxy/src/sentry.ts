@@ -9,8 +9,8 @@
  * the summary verbatim — `buildCompletionErrorEvent` sends an explicit allowlist
  * of the fields that ARE safe (classification fields plus the content-redacted
  * `responseBodySnippet`), tagged with the same requestId so a single id joins the
- * mobile event, the worker event, and the Cloudflare Workers Logs line (which
- * still carries the full bounded `errorMessage` for operator-only debugging).
+ * mobile event, the worker event, and the Cloudflare Workers Logs line. The log
+ * path applies a sibling explicit allowlist and also excludes `errorMessage`.
  *
  * We hand-roll the envelope rather than depend on `@sentry/cloudflare`:
  * the SDK requires the `nodejs_compat` flag and
@@ -20,7 +20,11 @@
  */
 
 import type { CompletionErrorSummary } from './handler.js';
-import type { ExecutionContext, ProxyEnv } from './types.js';
+import type {
+  ExecutionContext,
+  GenerationOperationContext,
+  ProxyEnv,
+} from './types.js';
 
 /** Request-scoped context for a completion failure (not carried by the summary). */
 export interface SentryEventMeta {
@@ -28,6 +32,7 @@ export interface SentryEventMeta {
   stage: string;
   providerId: string;
   modelId: string;
+  operation?: GenerationOperationContext;
 }
 
 export interface SentryEvent {
@@ -38,7 +43,10 @@ export interface SentryEvent {
   logger: string;
   message: string;
   tags: Record<string, string>;
-  contexts: { completion_error: Record<string, unknown> };
+  contexts: {
+    completion_error: Record<string, unknown>;
+    generation_operation?: Record<string, unknown>;
+  };
 }
 
 interface ParsedDsn {
@@ -114,6 +122,21 @@ export function buildCompletionErrorEvent(
     tags.upstream_status = String(summary.statusCode);
   }
 
+  const operation = meta.operation;
+  if (operation) {
+    tags.generation_id = capTagValue(operation.generationId);
+    tags.operation_phase = capTagValue(operation.phase);
+    tags.operation_ordinal = capTagValue(String(
+      operation.phase === 'planning'
+        ? operation.planningOrdinal
+        : operation.milestoneOrdinal,
+    ));
+    tags.operation_attempt = capTagValue(String(operation.attempt));
+    if (operation.phase === 'milestone') {
+      tags.milestone_id = capTagValue(operation.milestoneId);
+    }
+  }
+
   return {
     event_id: crypto.randomUUID().replace(/-/g, ''),
     timestamp: Date.now() / 1000,
@@ -133,6 +156,26 @@ export function buildCompletionErrorEvent(
         upstreamUrlHost: summary.upstreamUrlHost,
         responseBodySnippet: summary.responseBodySnippet,
       },
+      ...(operation
+        ? {
+            generation_operation: operation.phase === 'planning'
+              ? {
+                  phase: 'planning',
+                  generationId: operation.generationId,
+                  requestId: operation.requestId,
+                  ordinal: operation.planningOrdinal,
+                  attempt: operation.attempt,
+                }
+              : {
+                  phase: 'milestone',
+                  generationId: operation.generationId,
+                  requestId: operation.requestId,
+                  milestoneId: operation.milestoneId,
+                  ordinal: operation.milestoneOrdinal,
+                  attempt: operation.attempt,
+                },
+          }
+        : {}),
     },
   };
 }

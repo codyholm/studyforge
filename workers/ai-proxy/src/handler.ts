@@ -8,6 +8,7 @@ import { isKnownProviderId, resolveProviderRoute, type ProviderRoute } from './p
 import { VercelAITransport } from './transports/vercel-ai.js';
 import { FetchTransport } from './transports/fetch.js';
 import { GenerationCourseSchemaSchema } from './course-schema.js';
+import { normalizeOperationContext } from './operation-context.js';
 import type { Transport, TransportRequest, TransportResult } from './transports/types.js';
 import type {
   ExecutionContext,
@@ -683,9 +684,24 @@ export async function handleProxyRequest(
     return json(400, { error: 'Body must be valid JSON' });
   }
 
+  const operationCandidate = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+    ? (parsed as Record<string, unknown>).operation
+    : undefined;
+  const operation = normalizeOperationContext(operationCandidate);
+  if (operation === null) {
+    return json(400, { error: 'Malformed operation context' });
+  }
+
   const payload = normalizePayload(parsed);
   if (!payload) {
     return json(400, { error: 'Malformed payload' });
+  }
+
+  if (operation) {
+    payload.operation = operation;
+    if (requestId !== operation.requestId) {
+      return json(400, { error: 'X-Request-ID must match operation.requestId' });
+    }
   }
 
   if (env.PROXY_DISABLE_STREAMING === 'true' && payload.stream) {
@@ -793,6 +809,7 @@ export async function handleProxyRequest(
       payload,
       authType,
       requestId,
+      operation,
       bodyChars: bodyText.length,
       durationMs: Date.now() - completionStartedAt,
       env,
@@ -901,6 +918,7 @@ export async function handleProxyRequest(
                   },
                   authType,
                   requestId,
+                  operation,
                   status: 200,
                   bodyChars: bodyText.length,
                   durationMs: Date.now() - completionStartedAt,
@@ -952,6 +970,7 @@ export async function handleProxyRequest(
       result: responseMetadata,
       authType,
       requestId,
+      operation,
       status: 200,
       bodyChars: bodyText.length,
       durationMs: Date.now() - completionStartedAt,
@@ -970,6 +989,7 @@ export async function handleProxyRequest(
       payload,
       authType,
       requestId,
+      operation,
       bodyChars: bodyText.length,
       durationMs: Date.now() - completionStartedAt,
       env,

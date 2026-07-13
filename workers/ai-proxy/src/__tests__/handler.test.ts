@@ -10,6 +10,7 @@
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { handleProxyRequest } from '../handler.js';
+import { VercelAITransport } from '../transports/vercel-ai.js';
 import { AI_BUDGETS } from '../budgets.js';
 import * as rateLimit from '../rate-limit.js';
 import * as dnsResolve from '../dns-resolve.js';
@@ -394,6 +395,139 @@ describe('handleProxyRequest', () => {
       const res = await handleProxyRequest(req, defaultEnv);
       expect(res.status).toBe(400);
       await expect(res.json()).resolves.toEqual({ error: 'Malformed payload' });
+    });
+
+    it('rejects a malformed operation before DeviceGuard accounting or provider execution', async () => {
+      const completeSpy = vi.spyOn(VercelAITransport.prototype, 'complete');
+      const req = createRequest({
+        headers: { 'X-Request-ID': 'request:malformed-operation' },
+        body: {
+          providerId: 'anthropic',
+          modelId: 'claude-sonnet',
+          request: { messages: [{ role: 'user', content: 'Hello' }] },
+          operation: {
+            phase: 'planning',
+            generationId: 'generation.1',
+            requestId: 'request:malformed-operation',
+            planningOrdinal: 0,
+            attempt: 0,
+            maxAttempts: 3,
+            unexpected: 'must be rejected',
+          },
+        },
+      });
+
+      const res = await handleProxyRequest(req, defaultEnv);
+
+      expect(res.status).toBe(400);
+      // Existing access checks remain ahead of body parsing and validation.
+      expect(rateLimit.checkRateLimit).toHaveBeenCalledWith(
+        'test-device',
+        'byok',
+        undefined,
+        undefined,
+      );
+      expect(rateLimit.beginRequest).not.toHaveBeenCalled();
+      expect(rateLimit.completeRequest).not.toHaveBeenCalled();
+      expect(rateLimit.recordUsage).not.toHaveBeenCalled();
+      expect(completeSpy).not.toHaveBeenCalled();
+    });
+
+    it('rejects header/body request ID disagreement before accounting or provider execution', async () => {
+      const completeSpy = vi.spyOn(VercelAITransport.prototype, 'complete');
+      const req = createRequest({
+        headers: { 'X-Request-ID': 'request:header-id' },
+        body: {
+          providerId: 'anthropic',
+          modelId: 'claude-sonnet',
+          request: { messages: [{ role: 'user', content: 'Hello' }] },
+          operation: {
+            phase: 'planning',
+            generationId: 'generation.1',
+            requestId: 'request:body-id',
+            planningOrdinal: 0,
+            attempt: 0,
+            maxAttempts: 3,
+          },
+        },
+      });
+
+      const res = await handleProxyRequest(req, defaultEnv);
+
+      expect(res.status).toBe(400);
+      expect(rateLimit.checkRateLimit).toHaveBeenCalledTimes(1);
+      expect(rateLimit.beginRequest).not.toHaveBeenCalled();
+      expect(rateLimit.completeRequest).not.toHaveBeenCalled();
+      expect(completeSpy).not.toHaveBeenCalled();
+    });
+
+    it('rejects an operation-aware request with no physical request ID header', async () => {
+      const req = createRequest({
+        body: {
+          providerId: 'anthropic',
+          modelId: 'claude-sonnet',
+          request: { messages: [{ role: 'user', content: 'Hello' }] },
+          operation: {
+            phase: 'planning',
+            generationId: 'generation.1',
+            requestId: 'request:body-only',
+            planningOrdinal: 0,
+            attempt: 0,
+            maxAttempts: 3,
+          },
+        },
+      });
+
+      const res = await handleProxyRequest(req, defaultEnv);
+
+      expect(res.status).toBe(400);
+      expect(rateLimit.checkRateLimit).toHaveBeenCalledTimes(1);
+      expect(rateLimit.beginRequest).not.toHaveBeenCalled();
+      expect(rateLimit.completeRequest).not.toHaveBeenCalled();
+    });
+
+    it('keeps app authentication ahead of malformed operation parsing', async () => {
+      const req = createRequest({
+        headers: {
+          Authorization: 'Bearer wrong-secret',
+          'X-Request-ID': 'request:auth-first',
+        },
+        body: {
+          providerId: 'anthropic',
+          modelId: 'claude-sonnet',
+          request: { messages: [{ role: 'user', content: 'Hello' }] },
+          operation: { phase: 'planning' },
+        },
+      });
+
+      const res = await handleProxyRequest(req, { ...defaultEnv, APP_SECRET: 'correct-secret' });
+
+      expect(res.status).toBe(401);
+      expect(rateLimit.checkRateLimit).not.toHaveBeenCalled();
+      expect(rateLimit.beginRequest).not.toHaveBeenCalled();
+    });
+
+    it('keeps access throttling ahead of malformed operation parsing', async () => {
+      vi.mocked(rateLimit.checkRateLimit).mockResolvedValueOnce({
+        allowed: false,
+        reason: 'Hourly rate limit exceeded.',
+        retryAfterSeconds: 41,
+      });
+      const req = createRequest({
+        headers: { 'X-Request-ID': 'request:access-first' },
+        body: {
+          providerId: 'anthropic',
+          modelId: 'claude-sonnet',
+          request: { messages: [{ role: 'user', content: 'Hello' }] },
+          operation: { phase: 'planning' },
+        },
+      });
+
+      const res = await handleProxyRequest(req, defaultEnv);
+
+      expect(res.status).toBe(429);
+      expect(res.headers.get('Retry-After')).toBe('41');
+      expect(rateLimit.beginRequest).not.toHaveBeenCalled();
     });
 
     it('returns a Worker HTTP error for a malformed network diagnostic completion probe', async () => {

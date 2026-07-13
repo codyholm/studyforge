@@ -62,6 +62,33 @@ export interface ProxyMessage {
   content: string;
 }
 
+export interface PlanningGenerationOperationContext {
+  phase: 'planning';
+  generationId: string;
+  requestId: string;
+  planningOrdinal: number;
+  attempt: number;
+  maxAttempts: number;
+  courseId?: string;
+}
+
+export interface MilestoneGenerationOperationContext {
+  phase: 'milestone';
+  generationId: string;
+  requestId: string;
+  manifestHash: string;
+  milestoneId: string;
+  milestoneOrdinal: number;
+  milestoneCount: number;
+  attempt: number;
+  maxAttempts: number;
+  courseId?: string;
+}
+
+export type GenerationOperationContext =
+  | PlanningGenerationOperationContext
+  | MilestoneGenerationOperationContext;
+
 export type KnownStage = 'research' | 'analysis' | 'generation' | 'quizGeneration';
 
 // Compile-time-bound to KnownStage: this Record type has exactly KnownStage's
@@ -96,6 +123,7 @@ export interface ProxyCompletionRequest {
   };
   stream?: boolean;
   structured?: boolean;
+  operation?: GenerationOperationContext;
 }
 
 export interface ProxyCompletionResponse {

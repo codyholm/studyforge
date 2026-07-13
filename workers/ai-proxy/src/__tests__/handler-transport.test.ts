@@ -10,6 +10,8 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { handleProxyRequest } from '../handler.js';
 import { ERROR_MESSAGE_MAX_CHARS, TRUNCATION_SUFFIX } from '../redaction.js';
+import { VercelAITransport } from '../transports/vercel-ai.js';
+import { FetchTransport } from '../transports/fetch.js';
 import * as rateLimit from '../rate-limit.js';
 import * as dnsResolve from '../dns-resolve.js';
 import type { ProxyCompletionRequest } from '../types.js';
@@ -19,7 +21,7 @@ import { createRequest, defaultEnv } from './handler-test-utils.js';
 // A re-armable rendezvous used to deterministically park a completion inside
 // the transport (after it has claimed the idempotency key, before it resolves)
 // so a second concurrent request can observe the in-progress (202) replay path.
-const { hang } = vi.hoisted(() => {
+const { hang, telemetrySentinels } = vi.hoisted(() => {
   const hang = {
     reached: () => {},
     reachedPromise: Promise.resolve<void>(undefined),
@@ -30,7 +32,19 @@ const { hang } = vi.hoisted(() => {
       hang.gate = new Promise<void>((resolve) => { hang.release = resolve; });
     },
   };
-  return { hang };
+  const telemetrySentinels = {
+    topLevel: {
+      providerKey: 'sk-live-IN-BOUND-SECRET-doNotLog-9f8e7d6c5b4a',
+      privateSource: 'TOP-LEVEL-PRIVATE-SOURCE-doNotLog-7f6e5d4c',
+      privatePrompt: 'TOP-LEVEL-PRIVATE-PROMPT-doNotLog-3c2b1a',
+    },
+    nested: {
+      providerKey: 'sk-live-NESTED-SECRET-doNotLog-0a1b2c3d4e5f',
+      privateSource: 'NESTED-PRIVATE-SOURCE-doNotLog-6a7b8c9d',
+      privatePrompt: 'NESTED-PRIVATE-PROMPT-doNotLog-0d1e2f3a',
+    },
+  } as const;
+  return { hang, telemetrySentinels };
 });
 
 // Mock transports and rate limiting
@@ -148,14 +162,13 @@ vi.mock('../transports/vercel-ai.js', () => ({
       }
 
       if (request.modelId === 'throw-hostile-upstream-in-bound') {
-        // Same threat model as `throw-hostile-upstream`, but the sentinel secret
-        // sits well WITHIN the 300-char `errorMessage` bound instead of past it —
-        // the exact gap `throw-hostile-upstream` cannot exercise, since truncation
-        // there hides the secret by accident (it's placed past the cutoff) rather
-        // than by any actual redaction. All classification fields are populated so
-        // a Sentry-emission test can assert the full allowlisted key set is sent.
-        const secret = 'sk-live-IN-BOUND-SECRET-doNotLog-9f8e7d6c5b4a';
-        const error = new Error(`Upstream provider error: ${secret}`);
+        // Same threat model as `throw-hostile-upstream`, but every sentinel sits
+        // WITHIN the 300-char `errorMessage` bound. This proves content is removed
+        // rather than hidden accidentally by truncation after the cutoff.
+        const { providerKey, privateSource, privatePrompt } = telemetrySentinels.topLevel;
+        const error = new Error(
+          `Upstream provider error: key=${providerKey}; source=${privateSource}; prompt=${privatePrompt}`,
+        );
         error.name = 'AI_APICallError';
         Object.assign(error, {
           statusCode: 500,
@@ -169,7 +182,10 @@ vi.mock('../transports/vercel-ai.js', () => ({
       }
 
       if (request.modelId === 'throw-retry-error') {
-        const lastError = new Error('final attempt failed');
+        const { providerKey, privateSource, privatePrompt } = telemetrySentinels.nested;
+        const lastError = new Error(
+          `Final provider attempt failed: key=${providerKey}; source=${privateSource}; prompt=${privatePrompt}`,
+        );
         lastError.name = 'AI_APICallError';
         Object.assign(lastError, {
           statusCode: 529,
@@ -314,6 +330,67 @@ const tinyDiagnosticCompletionPayload = {
   stream: false,
 } satisfies ProxyCompletionRequest;
 
+const planningOperation = {
+  phase: 'planning',
+  generationId: 'generation.1',
+  requestId: 'request:transport-planning',
+  planningOrdinal: 0,
+  attempt: 0,
+  maxAttempts: 3,
+  courseId: 'course_1',
+} as const;
+
+const operationAwareCompletionPayload = {
+  providerId: 'anthropic',
+  modelId: 'claude-sonnet',
+  request: {
+    messages: [{ role: 'user', content: 'Hello' }],
+    maxTokens: 100,
+  },
+  operation: planningOperation,
+} satisfies ProxyCompletionRequest;
+
+const milestoneOperation = {
+  phase: 'milestone',
+  generationId: 'generation.1',
+  requestId: 'request:transport-milestone',
+  manifestHash: 'a'.repeat(64),
+  milestoneId: 'milestone:study-1',
+  milestoneOrdinal: 2,
+  milestoneCount: 5,
+  attempt: 1,
+  maxAttempts: 3,
+  courseId: 'course_1',
+} as const;
+
+const LEGACY_COMPLETION_USAGE_KEYS = [
+  'event',
+  'status',
+  'stage',
+  'providerId',
+  'modelId',
+  'authType',
+  'requestId',
+  'structured',
+  'stream',
+  'toolsRequested',
+  'toolCallCount',
+  'sourceCount',
+  'searchProvider',
+  'searchQueryCount',
+  'searchResultCount',
+  'searchDurationMs',
+  'searchError',
+  'stepCount',
+  'inputTokens',
+  'outputTokens',
+  'totalTokens',
+  'maxTokens',
+  'finishReason',
+  'bodyChars',
+  'durationMs',
+] as const;
+
 describe('handleProxyRequest', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
@@ -421,7 +498,92 @@ describe('handleProxyRequest', () => {
         maxTokens: 32000,
         finishReason: 'stop',
       });
+      expect(Object.keys(payload).sort()).toEqual([...LEGACY_COMPLETION_USAGE_KEYS].sort());
       expect(JSON.stringify(payload)).not.toContain('Hello');
+      logSpy.mockRestore();
+    });
+
+    it.each([
+      {
+        label: 'planning',
+        operation: planningOperation,
+        operationFields: {
+          generationId: planningOperation.generationId,
+          operationPhase: 'planning',
+          operationOrdinal: planningOperation.planningOrdinal,
+          operationAttempt: planningOperation.attempt,
+        },
+      },
+      {
+        label: 'milestone',
+        operation: milestoneOperation,
+        operationFields: {
+          generationId: milestoneOperation.generationId,
+          operationPhase: 'milestone',
+          milestoneId: milestoneOperation.milestoneId,
+          operationOrdinal: milestoneOperation.milestoneOrdinal,
+          operationAttempt: milestoneOperation.attempt,
+        },
+      },
+    ])('logs only allowlisted $label operation identity on successful usage', async ({
+      operation,
+      operationFields,
+    }) => {
+      const privatePrompt = 'private operation prompt sf-private-success-prompt-123';
+      const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+      const req = createRequest({
+        headers: { 'X-Request-ID': operation.requestId },
+        body: {
+          stage: 'research',
+          providerId: 'synthetic',
+          modelId: 'synthetic-research-model',
+          request: {
+            messages: [{ role: 'user', content: privatePrompt }],
+            maxTokens: 32000,
+            tools: ['web_search'],
+          },
+          operation,
+        },
+      });
+
+      const res = await handleProxyRequest(req, defaultEnv);
+      expect(res.status).toBe(200);
+
+      const usageCall = logSpy.mock.calls.find(([payload]) =>
+        typeof payload === 'object'
+        && payload !== null
+        && (payload as Record<string, unknown>).event === 'completion_usage',
+      );
+      expect(usageCall).toBeDefined();
+
+      const payload = usageCall?.[0] as Record<string, unknown>;
+      expect(payload).toMatchObject({
+        requestId: operation.requestId,
+        ...operationFields,
+      });
+      expect(Object.keys(payload).sort()).toEqual(
+        [...LEGACY_COMPLETION_USAGE_KEYS, ...Object.keys(operationFields)].sort(),
+      );
+
+      const serializedPayload = JSON.stringify(payload);
+      for (const sensitiveValue of [
+        'courseId',
+        operation.courseId,
+        'manifestHash',
+        milestoneOperation.manifestHash,
+        'milestoneCount',
+        'maxAttempts',
+        'planningOrdinal',
+        'milestoneOrdinal',
+        privatePrompt,
+        'https://example.test/search-result',
+        'Synthetic private source title',
+        'Synthetic private source snippet',
+        'test-key',
+        'synthetic response',
+      ]) {
+        expect(serializedPayload).not.toContain(sensitiveValue);
+      }
       logSpy.mockRestore();
     });
 
@@ -477,6 +639,101 @@ describe('handleProxyRequest', () => {
       const body = await res.json() as Record<string, unknown>;
       expect(body.content).toBe('mock response');
       expect(body.usage).toEqual({ inputTokens: 10, outputTokens: 20 });
+    });
+
+    it('keeps legacy and operation-aware completion transport requests and responses semantically identical', async () => {
+      const completeSpy = vi.spyOn(VercelAITransport.prototype, 'complete');
+      const legacyPayload = {
+        providerId: operationAwareCompletionPayload.providerId,
+        modelId: operationAwareCompletionPayload.modelId,
+        request: operationAwareCompletionPayload.request,
+      } satisfies ProxyCompletionRequest;
+
+      const legacyResponse = await handleProxyRequest(
+        createRequest({ body: legacyPayload }),
+        defaultEnv,
+      );
+      const operationResponse = await handleProxyRequest(
+        createRequest({
+          headers: { 'X-Request-ID': planningOperation.requestId },
+          body: operationAwareCompletionPayload,
+        }),
+        defaultEnv,
+      );
+
+      expect(legacyResponse.status).toBe(200);
+      expect(operationResponse.status).toBe(200);
+      const legacyResponseText = await legacyResponse.text();
+      const operationResponseText = await operationResponse.text();
+      expect(operationResponseText).toBe(legacyResponseText);
+      expect(JSON.parse(operationResponseText)).toEqual({
+        content: 'mock response',
+        usage: { inputTokens: 10, outputTokens: 20 },
+        finishReason: 'stop',
+      });
+      expect(completeSpy).toHaveBeenCalledTimes(2);
+
+      const legacyTransportRequest = completeSpy.mock.calls[0][0];
+      const operationTransportRequest = completeSpy.mock.calls[1][0];
+      expect(operationTransportRequest).toEqual(legacyTransportRequest);
+      expect(operationTransportRequest).toEqual({
+        providerId: 'anthropic',
+        apiKey: 'test-key',
+        modelId: 'claude-sonnet',
+        baseURL: 'https://api.anthropic.com',
+        system: undefined,
+        messages: [{ role: 'user', content: 'Hello' }],
+        maxTokens: 100,
+        temperature: undefined,
+        responseFormat: undefined,
+        tools: undefined,
+      });
+    });
+
+    it('keeps operation metadata out of streaming and structured TransportRequest values', async () => {
+      const streamSpy = vi.spyOn(VercelAITransport.prototype, 'stream');
+      const structuredSpy = vi.spyOn(VercelAITransport.prototype, 'generateStructured');
+      const expectedTransportRequest = {
+        providerId: 'anthropic',
+        apiKey: 'test-key',
+        modelId: 'claude-sonnet',
+        baseURL: 'https://api.anthropic.com',
+        system: undefined,
+        messages: [{ role: 'user', content: 'Hello' }],
+        maxTokens: 100,
+        temperature: undefined,
+        responseFormat: undefined,
+        tools: undefined,
+      };
+
+      const streamResponse = await handleProxyRequest(
+        createRequest({
+          headers: { 'X-Request-ID': planningOperation.requestId },
+          body: { ...operationAwareCompletionPayload, stream: true },
+        }),
+        defaultEnv,
+      );
+      expect(streamResponse.status).toBe(200);
+      await streamResponse.text();
+
+      const structuredResponse = await handleProxyRequest(
+        createRequest({
+          headers: { 'X-Request-ID': milestoneOperation.requestId },
+          body: {
+            ...operationAwareCompletionPayload,
+            operation: milestoneOperation,
+            structured: true,
+          },
+        }),
+        defaultEnv,
+      );
+      expect(structuredResponse.status).toBe(200);
+
+      expect(streamSpy).toHaveBeenCalledWith(expectedTransportRequest);
+      expect(structuredSpy).toHaveBeenCalledWith(
+        expectedTransportRequest,
+        expect.anything(),
+      );
     });
 
     it('routes a tiny valid network diagnostic completion probe through the non-streaming handler', async () => {
@@ -622,7 +879,6 @@ describe('handleProxyRequest', () => {
         maxTokens: 1000,
         failureKind: 'sdk-api-call-error',
         errorName: 'AI_APICallError',
-        errorMessage: 'upstream timed out',
         statusCode: 504,
         code: 'gateway_timeout',
         isRetryable: true,
@@ -635,6 +891,7 @@ describe('handleProxyRequest', () => {
         },
         responseBodySnippet: '{"error":"[redacted]"}',
       });
+      expect(payload).not.toHaveProperty('errorMessage');
       expect(JSON.stringify(payload)).not.toContain('Generate secret prompt');
       expect(JSON.stringify(payload)).not.toContain('Private source title');
       expect(JSON.stringify(payload)).not.toContain('Private source text');
@@ -712,6 +969,36 @@ describe('handleProxyRequest', () => {
       errorSpy.mockRestore();
     });
 
+    it('uses the validated caller request ID for an operation-aware error reference', async () => {
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const req = createRequest({
+        headers: { 'X-Request-ID': milestoneOperation.requestId },
+        body: {
+          providerId: 'anthropic',
+          modelId: 'throw-structured',
+          request: { messages: [{ role: 'user', content: 'Generate' }], maxTokens: 1000 },
+          structured: true,
+          operation: milestoneOperation,
+        },
+      });
+
+      const res = await handleProxyRequest(req, defaultEnv);
+
+      expect(res.status).toBe(500);
+      await expect(res.json()).resolves.toEqual({
+        error: 'Proxy request failed',
+        requestId: milestoneOperation.requestId,
+        failureKind: 'sdk-api-call-error',
+      });
+      const errorCall = errorSpy.mock.calls.find(([payload]) =>
+        typeof payload === 'object'
+        && payload !== null
+        && (payload as Record<string, unknown>).event === 'completion_error',
+      );
+      expect(errorCall?.[0]).toMatchObject({ requestId: milestoneOperation.requestId });
+      errorSpy.mockRestore();
+    });
+
     it('returns bounded provider details plus requestId/failureKind for admin-bypassed structured failures', async () => {
       const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
       const req = createRequest({
@@ -781,14 +1068,12 @@ describe('handleProxyRequest', () => {
       const logPayload = errorCall?.[0] as Record<string, unknown>;
       expect(JSON.stringify(logPayload)).not.toContain(secret);
       expect(logPayload.failureKind).toBe('sdk-api-call-error');
-      expect((logPayload.errorMessage as string).length).toBeLessThanOrEqual(
-        ERROR_MESSAGE_MAX_CHARS + TRUNCATION_SUFFIX.length,
-      );
+      expect(logPayload).not.toHaveProperty('errorMessage');
       expect(logPayload.responseBodySnippet).toBe('{"error":"[redacted]"}');
       errorSpy.mockRestore();
     });
 
-    it('summarizes RetryError with a redacted one-level lastError drill-down and attempt count', async () => {
+    it('retains RetryError classification and attempt metadata without nested provider message content', async () => {
       const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
       const req = createRequest({
         body: {
@@ -808,18 +1093,27 @@ describe('handleProxyRequest', () => {
         && (payload as Record<string, unknown>).event === 'completion_error',
       );
       const logPayload = errorCall?.[0] as Record<string, unknown>;
-      expect(logPayload.failureKind).toBe('sdk-retry-error');
-      expect(logPayload.retryAttempts).toBe(3);
+      expect(logPayload).toMatchObject({
+        failureKind: 'sdk-retry-error',
+        errorName: 'AI_RetryError',
+        retryAttempts: 3,
+      });
 
       const lastError = logPayload.lastError as Record<string, unknown>;
       expect(lastError).toBeDefined();
-      expect(lastError.failureKind).toBe('sdk-api-call-error');
-      expect(lastError.statusCode).toBe(529);
+      expect(lastError).toMatchObject({
+        failureKind: 'sdk-api-call-error',
+        errorName: 'AI_APICallError',
+        statusCode: 529,
+      });
       expect(lastError.responseBodySnippet).toBe('{"error":"[redacted]"}');
       // The nested lastError never drills down further (one level only).
       expect(lastError.lastError).toBeUndefined();
-      // The nested private prompt never leaks.
-      expect(JSON.stringify(logPayload)).not.toContain('nested secret prompt');
+      const serializedLog = JSON.stringify(logPayload);
+      for (const sentinel of Object.values(telemetrySentinels.nested)) {
+        expect(serializedLog).not.toContain(sentinel);
+      }
+      expect(serializedLog).not.toContain('nested secret prompt');
       errorSpy.mockRestore();
     });
 
@@ -861,6 +1155,33 @@ describe('handleProxyRequest', () => {
 
       const body = await res.json() as Record<string, unknown>;
       expect(body.content).toBe('fetch response');
+    });
+
+    it('keeps operation metadata out of the fetch-fallback TransportRequest', async () => {
+      const completeSpy = vi.spyOn(FetchTransport.prototype, 'complete');
+      const req = createRequest({
+        headers: { 'X-Request-ID': planningOperation.requestId },
+        body: operationAwareCompletionPayload,
+      });
+
+      const res = await handleProxyRequest(req, {
+        ...defaultEnv,
+        TRANSPORT_OVERRIDE: 'fetch',
+      });
+
+      expect(res.status).toBe(200);
+      expect(completeSpy).toHaveBeenCalledWith({
+        providerId: 'anthropic',
+        apiKey: 'test-key',
+        modelId: 'claude-sonnet',
+        baseURL: 'https://api.anthropic.com',
+        system: undefined,
+        messages: [{ role: 'user', content: 'Hello' }],
+        maxTokens: 100,
+        temperature: undefined,
+        responseFormat: undefined,
+        tools: undefined,
+      });
     });
 
     describe('Sentry emission', () => {
@@ -921,12 +1242,11 @@ describe('handleProxyRequest', () => {
         errorSpy.mockRestore();
       });
 
-      it('never sends errorMessage to Sentry, even when a secret sits within the 300-char bound', async () => {
+      it('keeps in-bound provider message content out of Sentry and retained Worker logs', async () => {
         const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
         const fetchSpy = vi
           .spyOn(globalThis, 'fetch')
           .mockResolvedValue(new Response(null, { status: 200 }));
-        const secret = 'sk-live-IN-BOUND-SECRET-doNotLog-9f8e7d6c5b4a';
         const req = createRequest({
           headers: { 'X-Request-ID': 'req-sentry-bound' },
           body: {
@@ -943,12 +1263,31 @@ describe('handleProxyRequest', () => {
         });
         expect(res.status).toBe(500);
 
+        const errorCall = errorSpy.mock.calls.find(([payload]) =>
+          typeof payload === 'object'
+          && payload !== null
+          && (payload as Record<string, unknown>).event === 'completion_error',
+        );
+        expect(errorCall).toBeDefined();
+        const logPayload = errorCall?.[0] as Record<string, unknown>;
+        expect(logPayload).toMatchObject({
+          failureKind: 'sdk-api-call-error',
+          errorName: 'AI_APICallError',
+          statusCode: 500,
+        });
+        const serializedLog = JSON.stringify(logPayload);
+        for (const sentinel of Object.values(telemetrySentinels.topLevel)) {
+          expect(serializedLog).not.toContain(sentinel);
+        }
+
         expect(fetchSpy).toHaveBeenCalledTimes(1);
         const [, init] = fetchSpy.mock.calls[0];
         const envelope = String(init?.body);
-        // The sentinel secret sits ~26 chars into the message — well inside the
-        // 300-char bound where `errorMessage` would otherwise carry it verbatim.
-        expect(envelope).not.toContain(secret);
+        // Every sentinel sits inside the 300-char bound where `errorMessage`
+        // would otherwise carry it verbatim.
+        for (const sentinel of Object.values(telemetrySentinels.topLevel)) {
+          expect(envelope).not.toContain(sentinel);
+        }
         expect(envelope).not.toContain('Upstream provider error');
 
         const event = JSON.parse(envelope.split('\n')[2]) as {

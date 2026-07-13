@@ -14,8 +14,15 @@ import {
   sendSentryEvent,
   captureCompletionError,
 } from '../sentry.js';
+import { normalizeOperationContext } from '../operation-context.js';
+import { logCompletionError } from '../handler/error-summary.js';
 import type { CompletionErrorSummary } from '../handler.js';
-import type { ExecutionContext, ProxyEnv } from '../types.js';
+import type {
+  ExecutionContext,
+  GenerationOperationContext,
+  ProxyCompletionRequest,
+  ProxyEnv,
+} from '../types.js';
 
 const SUMMARY: CompletionErrorSummary = {
   failureKind: 'sdk-api-call-error',
@@ -36,6 +43,45 @@ const META = {
 };
 
 const DSN = 'https://pub-key@o123.ingest.sentry.io/456';
+
+const PRIVATE_COURSE_ID = 'course.private-do-not-capture';
+const PRIVATE_PROMPT = 'prompt-private-do-not-capture';
+const PRIVATE_SOURCE = 'source-private-do-not-capture';
+const PRIVATE_PROVIDER_KEY = 'sk-live-private-do-not-capture';
+const PRIVATE_RESPONSE_BODY = 'response-body-private-do-not-capture';
+
+const PLANNING_OPERATION = {
+  phase: 'planning',
+  generationId: 'generation.planning-1',
+  requestId: META.requestId,
+  planningOrdinal: 7,
+  attempt: 2,
+  maxAttempts: 3,
+  courseId: PRIVATE_COURSE_ID,
+} satisfies GenerationOperationContext;
+
+const MILESTONE_OPERATION = {
+  phase: 'milestone',
+  generationId: 'generation.milestone-1',
+  requestId: 'req-milestone-error',
+  manifestHash: 'b'.repeat(64),
+  milestoneId: 'milestone.study-2',
+  milestoneOrdinal: 2,
+  milestoneCount: 5,
+  attempt: 1,
+  maxAttempts: 3,
+  courseId: PRIVATE_COURSE_ID,
+} satisfies GenerationOperationContext;
+
+function requireNormalizedOperation(
+  operation: GenerationOperationContext,
+): GenerationOperationContext {
+  const normalized = normalizeOperationContext(operation);
+  if (!normalized) {
+    throw new Error('Test fixture must satisfy the Worker operation contract');
+  }
+  return normalized;
+}
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -121,6 +167,243 @@ describe('buildCompletionErrorEvent', () => {
       ].sort(),
     );
     expect(event.contexts.completion_error).not.toHaveProperty('errorMessage');
+  });
+
+  it('keeps legacy tags and contexts unchanged when operation context is omitted', () => {
+    const event = buildCompletionErrorEvent(SUMMARY, META);
+
+    expect(Object.keys(event.tags).sort()).toEqual(
+      [
+        'failure_kind',
+        'model_id',
+        'provider_id',
+        'request_id',
+        'source',
+        'stage',
+        'upstream_host',
+        'upstream_status',
+      ].sort(),
+    );
+    expect(Object.keys(event.contexts)).toEqual(['completion_error']);
+    expect(event.contexts).not.toHaveProperty('generation_operation');
+  });
+
+  it('adds only selected planning identities to Sentry tags and context', () => {
+    const operation = requireNormalizedOperation(PLANNING_OPERATION);
+    const event = buildCompletionErrorEvent(SUMMARY, { ...META, operation });
+
+    expect(event.tags).toMatchObject({
+      request_id: PLANNING_OPERATION.requestId,
+      generation_id: PLANNING_OPERATION.generationId,
+      operation_phase: 'planning',
+      operation_ordinal: '7',
+      operation_attempt: '2',
+    });
+    expect(Object.keys(event.tags).sort()).toEqual(
+      [
+        'failure_kind',
+        'generation_id',
+        'model_id',
+        'operation_attempt',
+        'operation_ordinal',
+        'operation_phase',
+        'provider_id',
+        'request_id',
+        'source',
+        'stage',
+        'upstream_host',
+        'upstream_status',
+      ].sort(),
+    );
+    expect(event.tags.milestone_id).toBeUndefined();
+    expect(event.contexts.generation_operation).toEqual({
+      phase: 'planning',
+      generationId: PLANNING_OPERATION.generationId,
+      requestId: PLANNING_OPERATION.requestId,
+      ordinal: 7,
+      attempt: 2,
+    });
+
+    const serializedEvent = JSON.stringify(event);
+    expect(serializedEvent).not.toContain(PRIVATE_COURSE_ID);
+    expect(serializedEvent).not.toContain('courseId');
+    expect(serializedEvent).not.toContain('maxAttempts');
+  });
+
+  it('ignores an invalid raw operation object instead of spreading or capturing it', () => {
+    const rawInvalidOperation = {
+      phase: 'milestone',
+      generationId: 'generation.invalid-raw',
+      requestId: META.requestId,
+      planningOrdinal: 0,
+      prompt: PRIVATE_PROMPT,
+      source: PRIVATE_SOURCE,
+      providerKey: PRIVATE_PROVIDER_KEY,
+      responseBody: PRIVATE_RESPONSE_BODY,
+      courseId: PRIVATE_COURSE_ID,
+    };
+    expect(normalizeOperationContext(rawInvalidOperation)).toBeNull();
+
+    const metaWithRawOperation = { ...META, rawOperation: rawInvalidOperation };
+    const event = buildCompletionErrorEvent(SUMMARY, metaWithRawOperation);
+    const serializedEvent = JSON.stringify(event);
+
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const payload = {
+      providerId: 'synthetic',
+      modelId: 'MiniMax-M3',
+      request: { messages: [{ role: 'user', content: 'safe prompt' }] },
+    } satisfies ProxyCompletionRequest;
+    const errorOptions = {
+      error: new Error('safe upstream failure'),
+      payload,
+      authType: 'byok' as const,
+      requestId: META.requestId,
+      bodyChars: 128,
+      durationMs: 10,
+      env: {} as ProxyEnv,
+      rawOperation: rawInvalidOperation,
+    };
+    logCompletionError(errorOptions);
+    const errorCall = errorSpy.mock.calls.find(([value]) =>
+      typeof value === 'object'
+      && value !== null
+      && (value as Record<string, unknown>).event === 'completion_error',
+    );
+    expect(errorCall).toBeDefined();
+    const serializedLog = JSON.stringify(errorCall?.[0]);
+
+    expect(event.tags).not.toHaveProperty('generation_id');
+    expect(event.tags).not.toHaveProperty('operation_phase');
+    expect(event.contexts).not.toHaveProperty('generation_operation');
+    expect(errorCall?.[0]).not.toHaveProperty('generationId');
+    expect(errorCall?.[0]).not.toHaveProperty('operationPhase');
+    expect(serializedEvent).not.toContain('generation.invalid-raw');
+    expect(serializedEvent).not.toContain(PRIVATE_PROMPT);
+    expect(serializedEvent).not.toContain(PRIVATE_SOURCE);
+    expect(serializedEvent).not.toContain(PRIVATE_PROVIDER_KEY);
+    expect(serializedEvent).not.toContain(PRIVATE_RESPONSE_BODY);
+    expect(serializedEvent).not.toContain(PRIVATE_COURSE_ID);
+    expect(serializedLog).not.toContain('generation.invalid-raw');
+    expect(serializedLog).not.toContain(PRIVATE_PROMPT);
+    expect(serializedLog).not.toContain(PRIVATE_SOURCE);
+    expect(serializedLog).not.toContain(PRIVATE_PROVIDER_KEY);
+    expect(serializedLog).not.toContain(PRIVATE_RESPONSE_BODY);
+    expect(serializedLog).not.toContain(PRIVATE_COURSE_ID);
+  });
+});
+
+describe('operation-aware completion error telemetry', () => {
+  it('logs and captures only selected milestone identities and excludes raw content', () => {
+    const operation = requireNormalizedOperation(MILESTONE_OPERATION);
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValue(new Response(null, { status: 200 }));
+    const upstreamError = new Error('upstream request failed');
+    upstreamError.name = 'AI_APICallError';
+    Object.assign(upstreamError, {
+      statusCode: 500,
+      responseBody: JSON.stringify({
+        apiKey: PRIVATE_PROVIDER_KEY,
+        source: PRIVATE_SOURCE,
+        response: PRIVATE_RESPONSE_BODY,
+      }),
+    });
+    const payload = {
+      providerId: 'synthetic',
+      modelId: 'MiniMax-M3',
+      request: {
+        messages: [{
+          role: 'user',
+          content: `${PRIVATE_PROMPT} ${PRIVATE_SOURCE}`,
+        }],
+        maxTokens: 1_000,
+      },
+      structured: true,
+    } satisfies ProxyCompletionRequest;
+
+    logCompletionError({
+      error: upstreamError,
+      payload,
+      authType: 'byok',
+      requestId: MILESTONE_OPERATION.requestId,
+      operation,
+      bodyChars: 512,
+      durationMs: 25,
+      env: { SENTRY_DSN: DSN } as ProxyEnv,
+    });
+
+    const errorCall = errorSpy.mock.calls.find(([value]) =>
+      typeof value === 'object'
+      && value !== null
+      && (value as Record<string, unknown>).event === 'completion_error',
+    );
+    expect(errorCall).toBeDefined();
+    const logPayload = errorCall?.[0] as Record<string, unknown>;
+    expect(logPayload).toMatchObject({
+      requestId: MILESTONE_OPERATION.requestId,
+      generationId: MILESTONE_OPERATION.generationId,
+      operationPhase: 'milestone',
+      milestoneId: MILESTONE_OPERATION.milestoneId,
+      operationOrdinal: 2,
+      operationAttempt: 1,
+    });
+
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    const [, init] = fetchSpy.mock.calls[0];
+    const envelope = String(init?.body);
+    const event = JSON.parse(envelope.split('\n')[2]) as {
+      tags: Record<string, string>;
+      contexts: Record<string, Record<string, unknown>>;
+    };
+    expect(event.tags).toMatchObject({
+      request_id: MILESTONE_OPERATION.requestId,
+      generation_id: MILESTONE_OPERATION.generationId,
+      operation_phase: 'milestone',
+      milestone_id: MILESTONE_OPERATION.milestoneId,
+      operation_ordinal: '2',
+      operation_attempt: '1',
+    });
+    expect(Object.keys(event.tags).sort()).toEqual(
+      [
+        'failure_kind',
+        'generation_id',
+        'milestone_id',
+        'model_id',
+        'operation_attempt',
+        'operation_ordinal',
+        'operation_phase',
+        'provider_id',
+        'request_id',
+        'source',
+        'stage',
+        'upstream_status',
+      ].sort(),
+    );
+    expect(event.contexts.generation_operation).toEqual({
+      phase: 'milestone',
+      generationId: MILESTONE_OPERATION.generationId,
+      requestId: MILESTONE_OPERATION.requestId,
+      milestoneId: MILESTONE_OPERATION.milestoneId,
+      ordinal: 2,
+      attempt: 1,
+    });
+
+    const serializedTelemetry = `${JSON.stringify(logPayload)}\n${envelope}`;
+    expect(serializedTelemetry).not.toContain(MILESTONE_OPERATION.manifestHash);
+    expect(serializedTelemetry).not.toContain('manifestHash');
+    expect(serializedTelemetry).not.toContain('milestoneCount');
+    expect(serializedTelemetry).not.toContain('maxAttempts');
+    expect(serializedTelemetry).not.toContain(PRIVATE_COURSE_ID);
+    expect(serializedTelemetry).not.toContain(PRIVATE_PROMPT);
+    expect(serializedTelemetry).not.toContain(PRIVATE_SOURCE);
+    expect(serializedTelemetry).not.toContain(PRIVATE_PROVIDER_KEY);
+    expect(serializedTelemetry).not.toContain(PRIVATE_RESPONSE_BODY);
+    expect(logPayload).not.toHaveProperty('manifestHash');
+    expect(logPayload).not.toHaveProperty('milestoneCount');
+    expect(logPayload).not.toHaveProperty('maxAttempts');
+    expect(logPayload).not.toHaveProperty('courseId');
   });
 });
 
