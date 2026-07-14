@@ -38,6 +38,12 @@ const { hang } = vi.hoisted(() => {
   return { hang };
 });
 
+const generationAccounting = vi.hoisted(() => ({
+  begin: vi.fn(),
+  complete: vi.fn(),
+  seal: vi.fn(),
+}));
+
 // Mock transports and rate limiting
 vi.mock('../transports/vercel-ai.js', () => ({
   VercelAITransport: class {
@@ -277,6 +283,9 @@ vi.mock('../rate-limit.js', () => ({
   // concurrency, quota) override these per-test — see useRealAccountingGate.
   beginRequest: vi.fn().mockResolvedValue({ kind: 'ok' }),
   completeRequest: vi.fn().mockResolvedValue(undefined),
+  beginGenerationOperation: generationAccounting.begin,
+  completeGenerationOperation: generationAccounting.complete,
+  sealGenerationManifest: generationAccounting.seal,
   recordUsage: vi.fn(),
 }));
 
@@ -323,6 +332,33 @@ async function useRealAccountingGate(envOverrides: Partial<ProxyEnv> = {}): Prom
   return { ...defaultEnv, ...envOverrides, DEVICE_GUARD: createFakeDeviceGuard() };
 }
 
+async function useRealGenerationAccountingGate(
+  envOverrides: Partial<ProxyEnv> = {},
+): Promise<ProxyEnv> {
+  const actual = await vi.importActual<typeof import('../rate-limit.js')>('../rate-limit.js');
+  vi.mocked(rateLimit.beginGenerationOperation).mockImplementation(actual.beginGenerationOperation);
+  vi.mocked(rateLimit.completeGenerationOperation).mockImplementation(actual.completeGenerationOperation);
+  return { ...defaultEnv, ...envOverrides, DEVICE_GUARD: createFakeDeviceGuard() };
+}
+
+function legacyDjb2Hash(value: string): string {
+  let hash = 5_381;
+  for (let index = 0; index < value.length; index += 1) {
+    hash = ((hash << 5) + hash) + value.charCodeAt(index);
+    hash |= 0;
+  }
+  return String(hash >>> 0);
+}
+
+async function versionedSha256(value: string): Promise<string> {
+  const bytes = new TextEncoder().encode(value);
+  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  const hex = Array.from(new Uint8Array(digest), (byte) =>
+    byte.toString(16).padStart(2, '0'),
+  ).join('');
+  return `sha256:${hex}`;
+}
+
 describe('handleProxyRequest', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
@@ -334,7 +370,267 @@ describe('handleProxyRequest', () => {
     // default every test so real-gate overrides never leak across tests.
     vi.mocked(rateLimit.beginRequest).mockResolvedValue({ kind: 'ok' });
     vi.mocked(rateLimit.completeRequest).mockResolvedValue(undefined);
+    generationAccounting.begin.mockReset().mockResolvedValue({ kind: 'execute' });
+    generationAccounting.complete.mockReset().mockResolvedValue(undefined);
+    generationAccounting.seal.mockReset().mockResolvedValue({ kind: 'sealed' });
     vi.mocked(dnsResolve.resolveHostIps).mockResolvedValue([]);
+  });
+
+  describe('generation manifest seal route', () => {
+    const requestId = 'request:seal-1';
+    const manifestHash = 'a'.repeat(64);
+    const orderedMilestoneIds = [
+      'outline',
+      'study-1',
+      'study-2',
+      'study-3',
+      'finalize',
+    ];
+
+    function validSealBody() {
+      return {
+        generationId: 'generation.seal-1',
+        requestId,
+        manifestHash,
+        milestoneIds: [...orderedMilestoneIds],
+        milestoneCount: orderedMilestoneIds.length,
+        maxAttempts: 2,
+      };
+    }
+
+    function expectNoAdmissionOrProviderWork() {
+      expect(rateLimit.checkRateLimit).not.toHaveBeenCalled();
+      expect(rateLimit.beginRequest).not.toHaveBeenCalled();
+      expect(rateLimit.completeRequest).not.toHaveBeenCalled();
+      expect(generationAccounting.begin).not.toHaveBeenCalled();
+      expect(generationAccounting.complete).not.toHaveBeenCalled();
+      expect(providers.resolveProviderRoute).not.toHaveBeenCalled();
+    }
+
+    const accessBoundaryCases: Array<{
+      label: string;
+      headers: Record<string, string>;
+      env: ProxyEnv;
+      status: number;
+      responseBody: Record<string, string>;
+    }> = [
+      {
+        label: 'app authentication',
+        headers: { Authorization: 'Bearer wrong-secret' },
+        env: { ...defaultEnv, APP_SECRET: 'app-secret' },
+        status: 401,
+        responseBody: { error: 'Unauthorized' },
+      },
+      {
+        label: 'device identity',
+        headers: { 'X-Device-ID': '' },
+        env: defaultEnv,
+        status: 400,
+        responseBody: { error: 'Missing X-Device-ID header' },
+      },
+      {
+        label: 'auth tier',
+        headers: { 'X-Auth-Type': 'invalid' },
+        env: defaultEnv,
+        status: 400,
+        responseBody: { error: 'Invalid or missing X-Auth-Type header' },
+      },
+    ];
+
+    it.each(accessBoundaryCases)('checks $label before parsing or DeviceGuard', async ({
+      headers,
+      env,
+      status,
+      responseBody,
+    }) => {
+      const req = createRequest({
+        path: '/v1/generation/seal',
+        headers,
+        body: { malformed: true },
+      });
+
+      const res = await handleProxyRequest(req, env);
+
+      expect(res.status).toBe(status);
+      await expect(res.json()).resolves.toEqual(responseBody);
+      expectNoAdmissionOrProviderWork();
+      expect(generationAccounting.seal).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      {
+        label: 'an extra key',
+        body: { ...validSealBody(), unexpected: true },
+      },
+      {
+        label: 'duplicate milestone IDs',
+        body: {
+          ...validSealBody(),
+          milestoneIds: ['outline', 'study-1', 'study-1', 'finalize'],
+          milestoneCount: 4,
+        },
+      },
+      {
+        label: 'a truncated manifest hash',
+        body: { ...validSealBody(), manifestHash: 'not-a-full-digest' },
+      },
+      {
+        label: 'a noncanonical milestone count',
+        body: { ...validSealBody(), milestoneCount: '05' },
+      },
+    ])('rejects $label without DeviceGuard or provider work', async ({ body }) => {
+      const req = createRequest({
+        path: '/v1/generation/seal',
+        headers: {
+          Authorization: 'Bearer app-secret',
+          'X-Request-ID': requestId,
+        },
+        body,
+      });
+
+      const res = await handleProxyRequest(req, { ...defaultEnv, APP_SECRET: 'app-secret' });
+
+      expect(res.status).toBe(400);
+      await expect(res.json()).resolves.toEqual({ error: 'Malformed generation seal payload' });
+      expectNoAdmissionOrProviderWork();
+      expect(generationAccounting.seal).not.toHaveBeenCalled();
+    });
+
+    it('rejects an oversized closed seal body before DeviceGuard or provider work', async () => {
+      const body = {
+        ...validSealBody(),
+        milestoneIds: ['outline', 'x'.repeat(128 * 1024), 'finalize'],
+        milestoneCount: 3,
+      };
+      const req = createRequest({
+        path: '/v1/generation/seal',
+        headers: {
+          Authorization: 'Bearer app-secret',
+          'X-Request-ID': requestId,
+        },
+        body,
+      });
+
+      const res = await handleProxyRequest(req, { ...defaultEnv, APP_SECRET: 'app-secret' });
+
+      expect(res.status).toBe(413);
+      await expect(res.json()).resolves.toEqual({ error: 'Generation seal body too large' });
+      expectNoAdmissionOrProviderWork();
+      expect(generationAccounting.seal).not.toHaveBeenCalled();
+    });
+
+    it('rejects header/body request identity disagreement before DeviceGuard', async () => {
+      const req = createRequest({
+        path: '/v1/generation/seal',
+        headers: {
+          Authorization: 'Bearer app-secret',
+          'X-Request-ID': 'request:different-header',
+        },
+        body: validSealBody(),
+      });
+
+      const res = await handleProxyRequest(req, { ...defaultEnv, APP_SECRET: 'app-secret' });
+
+      expect(res.status).toBe(400);
+      await expect(res.json()).resolves.toEqual({
+        error: 'X-Request-ID must match body.requestId',
+      });
+      expectNoAdmissionOrProviderWork();
+      expect(generationAccounting.seal).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      {
+        label: 'new seal',
+        guardResult: { kind: 'sealed' },
+        status: 200,
+        responseBody: { status: 'sealed' },
+      },
+      {
+        label: 'idempotent seal replay',
+        guardResult: { kind: 'replay' },
+        status: 200,
+        responseBody: { status: 'replay' },
+      },
+      {
+        label: 'immutable seal conflict',
+        guardResult: { kind: 'conflict' },
+        status: 409,
+        responseBody: { error: 'Generation manifest conflict' },
+      },
+    ])('maps $label without touching a provider', async ({
+      guardResult,
+      status,
+      responseBody,
+    }) => {
+      const body = validSealBody();
+      const serializedBody = JSON.stringify(body);
+      generationAccounting.seal.mockResolvedValueOnce(guardResult);
+      const req = createRequest({
+        path: '/v1/generation/seal',
+        headers: {
+          Authorization: 'Bearer app-secret',
+          'X-Request-ID': requestId,
+        },
+        body,
+      });
+
+      const res = await handleProxyRequest(req, { ...defaultEnv, APP_SECRET: 'app-secret' });
+
+      expect(res.status).toBe(status);
+      await expect(res.json()).resolves.toEqual(responseBody);
+      expect(generationAccounting.seal).toHaveBeenCalledWith(
+        'test-device',
+        {
+          generationId: body.generationId,
+          requestId,
+          bodyHash: await versionedSha256(serializedBody),
+          legacyBodyHash: legacyDjb2Hash(serializedBody),
+          manifestHash,
+          milestoneIds: orderedMilestoneIds,
+          milestoneCount: orderedMilestoneIds.length,
+          maxAttempts: 2,
+          now: expect.any(Number),
+        },
+        undefined,
+      );
+      expectNoAdmissionOrProviderWork();
+    });
+
+    it('retains request correlation without logging the raw device ID when sealing fails', async () => {
+      const rawDeviceId = 'private-device-seal-sentinel';
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      generationAccounting.seal.mockRejectedValueOnce(new Error('seal RPC failed'));
+      const req = createRequest({
+        path: '/v1/generation/seal',
+        headers: {
+          Authorization: 'Bearer app-secret',
+          'X-Device-ID': rawDeviceId,
+          'X-Request-ID': requestId,
+        },
+        body: validSealBody(),
+      });
+
+      const res = await handleProxyRequest(req, { ...defaultEnv, APP_SECRET: 'app-secret' });
+
+      expect(res.status).toBe(500);
+      await expect(res.json()).resolves.toEqual({
+        error: 'Generation manifest accounting failed',
+      });
+      const sealErrorCalls = errorSpy.mock.calls.filter(([payload]) =>
+        typeof payload === 'object'
+        && payload !== null
+        && (payload as Record<string, unknown>).event === 'generation_seal_accounting_error',
+      );
+      expect(sealErrorCalls).toHaveLength(1);
+      expect(sealErrorCalls[0][0]).toMatchObject({
+        event: 'generation_seal_accounting_error',
+        requestId,
+      });
+      expect(sealErrorCalls[0][0]).not.toHaveProperty('deviceId');
+      expect(JSON.stringify(sealErrorCalls[0][0])).not.toContain(rawDeviceId);
+      expect(providers.resolveProviderRoute).not.toHaveBeenCalled();
+    });
   });
 
   // -----------------------------------------------------------------------
@@ -667,29 +963,150 @@ describe('handleProxyRequest', () => {
       expect(rateLimit.recordUsage).not.toHaveBeenCalled();
     });
 
-    it('keeps normalized operation identity out of DeviceGuard inputs without changing accounting', async () => {
+    it('routes a normalized operation through generation-aware begin/complete with both physical digests', async () => {
       vi.spyOn(console, 'log').mockImplementation(() => {});
       const requestId = 'request:accounting-boundary';
+      const body = {
+        providerId: 'anthropic',
+        modelId: 'claude-sonnet',
+        request: {
+          messages: [{ role: 'user', content: 'Hello' }],
+          maxTokens: 100,
+        },
+        operation: {
+          phase: 'milestone',
+          generationId: 'generation.1',
+          requestId,
+          manifestHash: 'a'.repeat(64),
+          milestoneId: 'milestone:study-1',
+          milestoneOrdinal: 2,
+          milestoneCount: 5,
+          attempt: 1,
+          maxAttempts: 3,
+          courseId: 'course_1',
+        },
+      } as const;
+      const serializedBody = JSON.stringify(body);
       const req = createRequest({
         headers: { 'X-Request-ID': requestId },
+        body,
+      });
+
+      const res = await handleProxyRequest(req, defaultEnv);
+
+      expect(res.status).toBe(200);
+      expect(rateLimit.beginRequest).not.toHaveBeenCalled();
+      expect(rateLimit.completeRequest).not.toHaveBeenCalled();
+      expect(rateLimit.recordUsage).not.toHaveBeenCalled();
+      expect(generationAccounting.begin).toHaveBeenCalledTimes(1);
+      expect(generationAccounting.begin).toHaveBeenCalledWith(
+        'test-device',
+        {
+          authType: 'byok',
+          ip: undefined,
+          adminBypass: false,
+          requestId,
+          bodyHash: await versionedSha256(serializedBody),
+          legacyBodyHash: legacyDjb2Hash(serializedBody),
+          semanticDigest: expect.stringMatching(/^[a-f0-9]{64}$/),
+          operation: body.operation,
+          now: expect.any(Number),
+        },
+        undefined,
+      );
+      expect(generationAccounting.complete).toHaveBeenCalledTimes(1);
+      expect(generationAccounting.complete).toHaveBeenCalledWith(
+        'test-device',
+        {
+          adminBypass: false,
+          requestId,
+          semanticDigest: expect.stringMatching(/^[a-f0-9]{64}$/),
+          operation: body.operation,
+          response: expect.objectContaining({
+            content: 'mock response',
+            usage: { inputTokens: 10, outputTokens: 20 },
+          }),
+          now: expect.any(Number),
+        },
+        undefined,
+      );
+    });
+
+    it('rejects a generation auth-tier switch before provider routing', async () => {
+      vi.spyOn(console, 'log').mockImplementation(() => {});
+      const env = await useRealGenerationAccountingGate();
+      const generationId = 'generation.auth-tier-boundary';
+
+      function planningRequest(options: {
+        authType: 'free' | 'byok';
+        planningOrdinal: number;
+        requestId: string;
+      }): Request {
+        return createRequest({
+          headers: {
+            'X-Auth-Type': options.authType,
+            'X-BYOK-Key': options.authType === 'byok' ? 'test-api-key' : '',
+            'X-Request-ID': options.requestId,
+          },
+          body: {
+            providerId: 'anthropic',
+            modelId: 'claude-sonnet',
+            request: { messages: [{ role: 'user', content: 'Hello' }] },
+            operation: {
+              phase: 'planning',
+              generationId,
+              requestId: options.requestId,
+              planningOrdinal: options.planningOrdinal,
+              attempt: 0,
+              maxAttempts: 2,
+            },
+          },
+        });
+      }
+
+      const admitted = await handleProxyRequest(planningRequest({
+        authType: 'free',
+        planningOrdinal: 0,
+        requestId: 'request:auth-tier-free-admission',
+      }), env);
+      expect(admitted.status).toBe(200);
+      vi.mocked(providers.resolveProviderRoute).mockClear();
+
+      const switched = await handleProxyRequest(planningRequest({
+        authType: 'byok',
+        planningOrdinal: 1,
+        requestId: 'request:auth-tier-byok-switch',
+      }), env);
+
+      expect(switched.status).toBe(409);
+      await expect(switched.json()).resolves.toEqual({
+        error: 'Generation operation conflict',
+      });
+      expect(providers.resolveProviderRoute).not.toHaveBeenCalled();
+    });
+
+    it('retains request correlation without logging the raw device ID when generation finalization fails', async () => {
+      const rawDeviceId = 'private-device-finalize-sentinel';
+      const requestId = 'request:finalize-redaction';
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      vi.spyOn(console, 'log').mockImplementation(() => {});
+      generationAccounting.complete.mockRejectedValue(new Error('completion RPC failed'));
+      const req = createRequest({
+        headers: {
+          'X-Device-ID': rawDeviceId,
+          'X-Request-ID': requestId,
+        },
         body: {
           providerId: 'anthropic',
           modelId: 'claude-sonnet',
-          request: {
-            messages: [{ role: 'user', content: 'Hello' }],
-            maxTokens: 100,
-          },
+          request: { messages: [{ role: 'user', content: 'Hello' }] },
           operation: {
-            phase: 'milestone',
-            generationId: 'generation.1',
+            phase: 'planning',
+            generationId: 'generation.finalize-redaction',
             requestId,
-            manifestHash: 'a'.repeat(64),
-            milestoneId: 'milestone:study-1',
-            milestoneOrdinal: 2,
-            milestoneCount: 5,
-            attempt: 1,
-            maxAttempts: 3,
-            courseId: 'course_1',
+            planningOrdinal: 0,
+            attempt: 0,
+            maxAttempts: 2,
           },
         },
       });
@@ -697,39 +1114,120 @@ describe('handleProxyRequest', () => {
       const res = await handleProxyRequest(req, defaultEnv);
 
       expect(res.status).toBe(200);
-      expect(rateLimit.beginRequest).toHaveBeenCalledTimes(1);
-      expect(rateLimit.completeRequest).toHaveBeenCalledTimes(1);
-      expect(rateLimit.recordUsage).not.toHaveBeenCalled();
-
-      const beginInput = vi.mocked(rateLimit.beginRequest).mock.calls[0][1];
-      expect(Object.keys(beginInput).sort()).toEqual(
-        ['adminBypass', 'authType', 'bodyHash', 'ip', 'now', 'requestId'].sort(),
+      const finalizeErrorCalls = errorSpy.mock.calls.filter(([payload]) =>
+        typeof payload === 'object'
+        && payload !== null
+        && (payload as Record<string, unknown>).event === 'generation_operation_finalize_error',
       );
-      expect(beginInput).toMatchObject({
-        adminBypass: false,
-        authType: 'byok',
+      expect(finalizeErrorCalls).toHaveLength(1);
+      expect(finalizeErrorCalls[0][0]).toMatchObject({
+        event: 'generation_operation_finalize_error',
         requestId,
-        bodyHash: expect.any(String),
-        now: expect.any(Number),
+        outcome: 'success',
       });
+      expect(finalizeErrorCalls[0][0]).not.toHaveProperty('deviceId');
+      expect(JSON.stringify(finalizeErrorCalls[0][0])).not.toContain(rawDeviceId);
+      expect(generationAccounting.complete).toHaveBeenCalledTimes(2);
+    });
 
-      const completeInput = vi.mocked(rateLimit.completeRequest).mock.calls[0][1];
-      expect(Object.keys(completeInput).sort()).toEqual(
-        ['adminBypass', 'requestId', 'response'].sort(),
-      );
-      expect(completeInput).toMatchObject({
-        adminBypass: false,
-        requestId,
-        response: {
-          content: 'mock response',
-          usage: { inputTokens: 10, outputTokens: 20 },
+    it.each([
+      {
+        label: 'completed semantic replay',
+        gate: {
+          kind: 'completed',
+          response: {
+            content: 'cached semantic response',
+            usage: { inputTokens: 4, outputTokens: 6 },
+            finishReason: 'stop',
+          },
+        },
+        status: 200,
+        body: {
+          content: 'cached semantic response',
+          usage: { inputTokens: 4, outputTokens: 6 },
+          finishReason: 'stop',
+        },
+        retryAfter: null,
+      },
+      {
+        label: 'in-progress semantic replay',
+        gate: { kind: 'in_progress' },
+        status: 202,
+        body: { status: 'in_progress' },
+        retryAfter: null,
+      },
+      {
+        label: 'semantic or physical conflict',
+        gate: { kind: 'conflict' },
+        status: 409,
+        body: { error: 'Generation operation conflict' },
+        retryAfter: null,
+      },
+      {
+        label: 'generation admission quota',
+        gate: {
+          kind: 'quota_exceeded',
+          reason: 'Free generation limit reached.',
+          retryAfterSeconds: 37,
+        },
+        status: 429,
+        body: { error: 'Rate limited', details: 'Free generation limit reached.' },
+        retryAfter: '37',
+      },
+      {
+        label: 'active generation slot',
+        gate: { kind: 'slot_busy' },
+        status: 429,
+        body: { error: 'Only one concurrent generation is allowed per device' },
+        retryAfter: null,
+      },
+    ])('maps $label without provider execution or completion finalization', async ({
+      gate,
+      status,
+      body,
+      retryAfter,
+    }) => {
+      const completeSpy = vi.spyOn(VercelAITransport.prototype, 'complete');
+      const requestId = `request:mapping-${gate.kind}`;
+      generationAccounting.begin.mockResolvedValueOnce(gate);
+      const req = createRequest({
+        headers: { 'X-Request-ID': requestId },
+        body: {
+          providerId: 'anthropic',
+          modelId: 'claude-sonnet',
+          request: { messages: [{ role: 'user', content: 'Hello' }] },
+          operation: {
+            phase: 'planning',
+            generationId: 'generation.mapping',
+            requestId,
+            planningOrdinal: 0,
+            attempt: 0,
+            maxAttempts: 2,
+          },
         },
       });
 
-      const serializedGuardInputs = JSON.stringify({ beginInput, completeInput });
-      expect(serializedGuardInputs).not.toContain('generation.1');
-      expect(serializedGuardInputs).not.toContain('milestone:study-1');
-      expect(serializedGuardInputs).not.toContain('course_1');
+      const res = await handleProxyRequest(req, defaultEnv);
+
+      expect(res.status).toBe(status);
+      await expect(res.json()).resolves.toEqual(body);
+      expect(res.headers.get('Retry-After')).toBe(retryAfter);
+      expect(completeSpy).not.toHaveBeenCalled();
+      expect(providers.resolveProviderRoute).not.toHaveBeenCalled();
+      expect(generationAccounting.complete).not.toHaveBeenCalled();
+      expect(rateLimit.beginRequest).not.toHaveBeenCalled();
+      expect(rateLimit.completeRequest).not.toHaveBeenCalled();
+    });
+
+    it('keeps operation-absent completions on the legacy begin/complete path', async () => {
+      const res = await handleProxyRequest(createRequest(), defaultEnv);
+
+      expect(res.status).toBe(200);
+      expect(rateLimit.beginRequest).toHaveBeenCalledTimes(1);
+      expect(rateLimit.completeRequest).toHaveBeenCalledTimes(1);
+      expect(generationAccounting.begin).not.toHaveBeenCalled();
+      expect(generationAccounting.complete).not.toHaveBeenCalled();
+      expect(generationAccounting.seal).not.toHaveBeenCalled();
     });
 
     it('counts a STREAMING attempt up front at the same single timing', async () => {

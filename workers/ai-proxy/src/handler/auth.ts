@@ -240,7 +240,10 @@ export async function handleDiagnostic(request: Request, env: ProxyEnv, url: URL
   return json(200, payload);
 }
 
-export async function enforceRequestAccess(request: Request, env: ProxyEnv): Promise<RequestContext | Response> {
+export async function authenticateRequestAccess(
+  request: Request,
+  env: ProxyEnv,
+): Promise<RequestContext | Response> {
   const authError = await authenticateAppRequest(request, env);
   if (authError) {
     return authError;
@@ -259,6 +262,17 @@ export async function enforceRequestAccess(request: Request, env: ProxyEnv): Pro
     };
   }
 
+  return context;
+}
+
+export async function throttleGenerationRequest(
+  context: RequestContext,
+  env: ProxyEnv,
+): Promise<Response | null> {
+  if (context.adminBypass) {
+    return null;
+  }
+
   const rateCheck = await checkRateLimit(context.deviceId, context.authType, env.DEVICE_GUARD, context.clientIp);
   if (!rateCheck.allowed) {
     return json(
@@ -271,16 +285,21 @@ export async function enforceRequestAccess(request: Request, env: ProxyEnv): Pro
     );
   }
 
-  return context;
+  return null;
+}
+
+export async function enforceRequestAccess(request: Request, env: ProxyEnv): Promise<RequestContext | Response> {
+  const context = await authenticateRequestAccess(request, env);
+  if (context instanceof Response) {
+    return context;
+  }
+
+  const throttleResponse = await throttleGenerationRequest(context, env);
+  return throttleResponse ?? context;
 }
 
 export async function authenticateUtilityRequest(request: Request, env: ProxyEnv): Promise<RequestContext | Response> {
-  const authError = await authenticateAppRequest(request, env);
-  if (authError) {
-    return authError;
-  }
-
-  const context = getRequestContext(request);
+  const context = await authenticateRequestAccess(request, env);
   if (context instanceof Response) {
     return context;
   }
@@ -288,16 +307,7 @@ export async function authenticateUtilityRequest(request: Request, env: ProxyEnv
   // Utility routes (scrape, source-verify) only need the auth tier for
   // throttling — never the BYOK key. Strip it defensively so a stale client
   // that still sends X-BYOK-Key gets byte-identical handling.
-  const utilityContext = stripByokKey(context);
-
-  if (await isAdminBypassRequest(request, env)) {
-    return {
-      ...utilityContext,
-      adminBypass: true,
-    };
-  }
-
-  return utilityContext;
+  return stripByokKey(context);
 }
 
 export async function throttleSourceUtilityRequest(context: RequestContext, env: ProxyEnv): Promise<Response | null> {

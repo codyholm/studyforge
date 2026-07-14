@@ -1,8 +1,13 @@
 import {
+  beginGenerationOperation,
   beginRequest,
+  completeGenerationOperation,
   completeRequest,
+  sealGenerationManifest,
+  type BeginGenerationOperationResult,
   type BeginRequestResult,
   type CompleteCompletionRequestParams,
+  type CompleteGenerationOperationParams,
 } from './rate-limit.js';
 import { isKnownProviderId, resolveProviderRoute, type ProviderRoute } from './providers.js';
 import { VercelAITransport } from './transports/vercel-ai.js';
@@ -29,9 +34,11 @@ import {
 } from './handler/error-summary.js';
 import {
   type RequestContext,
+  authenticateRequestAccess,
   handleDiagnostic,
   enforceRequestAccess,
   authenticateUtilityRequest,
+  throttleGenerationRequest,
   throttleSourceUtilityRequest,
   recordRequestUsage,
 } from './handler/auth.js';
@@ -56,6 +63,7 @@ const MAX_FETCHED_RESPONSE_BYTES = 2 * 1024 * 1024;
 const MAX_SOURCE_VERIFY_SOURCES = 25;
 const MAX_SOURCE_VERIFY_BODY_BYTES = 64 * 1024;
 const MAX_SCRAPE_BODY_BYTES = 16 * 1024;
+const MAX_GENERATION_SEAL_BODY_BYTES = 64 * 1024;
 // /v1/parse pre-parse body cap. The legitimate ceiling is MAX_BASE64_CHARS
 // (14M base64 chars, one ASCII byte each in the JSON body) plus the JSON envelope
 // ({"content":"...","mimeType":"..."}) and the mimeType string — roughly
@@ -65,17 +73,62 @@ const MAX_PARSE_BODY_BYTES = 15 * 1024 * 1024;
 const MAX_SOURCE_VERIFY_SOURCE_ID_CHARS = 128;
 const MAX_SOURCE_VERIFY_URL_CHARS = 2_048;
 const MAX_SOURCE_VERIFY_TITLE_CHARS = 500;
+const GENERATION_IDENTIFIER_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]*$/;
+const MANIFEST_HASH_PATTERN = /^[a-f0-9]{64}$/;
 
 const vercelAI = new VercelAITransport();
 const fetchFallback = new FetchTransport();
 
-function hashBody(text: string): string {
+function legacyDjb2Hash(text: string): string {
   let hash = 5381;
   for (let i = 0; i < text.length; i += 1) {
     hash = ((hash << 5) + hash) + text.charCodeAt(i);
     hash |= 0;
   }
   return String(hash >>> 0);
+}
+
+async function sha256Hex(text: string): Promise<string> {
+  const bytes = new TextEncoder().encode(text);
+  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  return Array.from(new Uint8Array(digest), (byte) =>
+    byte.toString(16).padStart(2, '0'),
+  ).join('');
+}
+
+async function versionedSha256(text: string): Promise<string> {
+  return `sha256:${await sha256Hex(text)}`;
+}
+
+function canonicalJson(value: unknown): string {
+  if (value === null) {
+    return 'null';
+  }
+  if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
+    return JSON.stringify(value) ?? 'null';
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => canonicalJson(item)).join(',')}]`;
+  }
+  if (typeof value === 'object') {
+    const record = value as Record<string, unknown>;
+    const entries = Object.keys(record)
+      .filter((key) => record[key] !== undefined)
+      .sort()
+      .map((key) => `${JSON.stringify(key)}:${canonicalJson(record[key])}`);
+    return `{${entries.join(',')}}`;
+  }
+  throw new TypeError('Unsupported semantic digest input');
+}
+
+function canonicalSemanticPayload(payload: ProxyCompletionRequest): string {
+  if (!payload.operation) {
+    throw new TypeError('Operation context is required for a semantic digest');
+  }
+
+  const semanticOperation: Record<string, unknown> = { ...payload.operation };
+  delete semanticOperation.requestId;
+  return canonicalJson({ ...payload, operation: semanticOperation });
 }
 
 function normalizePayload(value: unknown): ProxyCompletionRequest | null {
@@ -264,6 +317,54 @@ async function finalizeCompleteRequestResilient(
   }
 }
 
+async function finalizeGenerationOperationResilient(
+  deviceId: string,
+  params: CompleteGenerationOperationParams,
+  env: ProxyEnv,
+  logMeta: { outcome: string; requestId: string },
+): Promise<void> {
+  try {
+    await completeGenerationOperation(deviceId, params, env.DEVICE_GUARD);
+    return;
+  } catch {
+    try {
+      await completeGenerationOperation(deviceId, params, env.DEVICE_GUARD);
+      return;
+    } catch (error) {
+      console.error({
+        event: 'generation_operation_finalize_error',
+        requestId: logMeta.requestId,
+        outcome: logMeta.outcome,
+        ...summarizeCompletionError(error),
+      });
+    }
+  }
+}
+
+function generationOperationGateResponse(gate: BeginGenerationOperationResult): Response | null {
+  switch (gate.kind) {
+    case 'execute':
+      return null;
+    case 'completed':
+      return json(200, gate.response);
+    case 'in_progress':
+      return json(202, { status: 'in_progress' });
+    case 'conflict':
+      return json(409, { error: 'Generation operation conflict' });
+    case 'quota_exceeded':
+      return json(
+        429,
+        { error: 'Rate limited', details: gate.reason },
+        gate.retryAfterSeconds ? { 'Retry-After': String(gate.retryAfterSeconds) } : undefined,
+      );
+    case 'slot_busy':
+      return json(429, { error: 'Only one concurrent generation is allowed per device' });
+  }
+
+  const exhaustiveGate: never = gate;
+  return exhaustiveGate;
+}
+
 async function readRequestTextWithByteLimit(
   request: Request,
   maxBytes: number,
@@ -289,6 +390,147 @@ async function readRequestTextWithByteLimit(
   return new TextDecoder('utf-8', { fatal: false }).decode(
     concatChunks(result.chunks, result.totalBytes),
   );
+}
+
+interface GenerationSealPayload {
+  generationId: string;
+  requestId: string;
+  manifestHash: string;
+  milestoneIds: string[];
+  milestoneCount: number;
+  maxAttempts: number;
+}
+
+const GENERATION_SEAL_KEYS: ReadonlyArray<keyof GenerationSealPayload> = [
+  'generationId',
+  'requestId',
+  'manifestHash',
+  'milestoneIds',
+  'milestoneCount',
+  'maxAttempts',
+];
+
+function isGenerationIdentifier(value: unknown): value is string {
+  return typeof value === 'string'
+    && value.length <= 64
+    && GENERATION_IDENTIFIER_PATTERN.test(value);
+}
+
+function isGenerationIdentifierList(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((item) => isGenerationIdentifier(item));
+}
+
+function normalizeGenerationSealPayload(value: unknown): GenerationSealPayload | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return null;
+  }
+
+  const candidate = value as Record<string, unknown>;
+  if (
+    Object.keys(candidate).length !== GENERATION_SEAL_KEYS.length
+    || !GENERATION_SEAL_KEYS.every((key) => Object.prototype.hasOwnProperty.call(candidate, key))
+  ) {
+    return null;
+  }
+
+  const {
+    generationId,
+    requestId,
+    manifestHash,
+    milestoneIds,
+    milestoneCount,
+    maxAttempts,
+  } = candidate;
+  if (
+    !isGenerationIdentifier(generationId)
+    || !isGenerationIdentifier(requestId)
+    || typeof manifestHash !== 'string'
+    || !MANIFEST_HASH_PATTERN.test(manifestHash)
+    || !isGenerationIdentifierList(milestoneIds)
+    || typeof milestoneCount !== 'number'
+    || !Number.isInteger(milestoneCount)
+    || milestoneCount < 3
+    || milestoneCount > 34
+    || milestoneIds.length !== milestoneCount
+    || new Set(milestoneIds).size !== milestoneIds.length
+    || typeof maxAttempts !== 'number'
+    || !Number.isInteger(maxAttempts)
+    || maxAttempts < 1
+    || maxAttempts > 3
+  ) {
+    return null;
+  }
+
+  return {
+    generationId,
+    requestId,
+    manifestHash,
+    milestoneIds,
+    milestoneCount,
+    maxAttempts,
+  };
+}
+
+async function handleGenerationSeal(
+  request: Request,
+  context: RequestContext,
+  env: ProxyEnv,
+): Promise<Response> {
+  const bodyText = await readRequestTextWithByteLimit(
+    request,
+    MAX_GENERATION_SEAL_BODY_BYTES,
+    'Generation seal body too large',
+  );
+  if (bodyText instanceof Response) {
+    return bodyText;
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(bodyText);
+  } catch {
+    return json(400, { error: 'Body must be valid JSON' });
+  }
+
+  const payload = normalizeGenerationSealPayload(parsed);
+  if (!payload) {
+    return json(400, { error: 'Malformed generation seal payload' });
+  }
+  if (context.requestId !== payload.requestId) {
+    return json(400, { error: 'X-Request-ID must match body.requestId' });
+  }
+
+  try {
+    const result = await sealGenerationManifest(
+      context.deviceId,
+      {
+        ...payload,
+        bodyHash: await versionedSha256(bodyText),
+        legacyBodyHash: legacyDjb2Hash(bodyText),
+        now: Date.now(),
+      },
+      env.DEVICE_GUARD,
+    );
+
+    switch (result.kind) {
+      case 'sealed':
+        return json(200, { status: 'sealed' });
+      case 'replay':
+        return json(200, { status: 'replay' });
+      case 'conflict':
+        return json(409, { error: 'Generation manifest conflict' });
+    }
+
+    const exhaustiveResult: never = result;
+    return exhaustiveResult;
+  } catch (error) {
+    console.error({
+      event: 'generation_seal_accounting_error',
+      requestId: context.requestId,
+      ...summarizeCompletionError(error),
+    });
+    return json(500, { error: 'Generation manifest accounting failed' });
+  }
 }
 
 type SourceVerifyPayloadReadResult =
@@ -559,6 +801,7 @@ export async function handleProxyRequest(
   if (
     url.pathname !== '/v1/complete'
     && url.pathname !== '/chat/completions'
+    && url.pathname !== '/v1/generation/seal'
     && url.pathname !== '/v1/scrape'
     && url.pathname !== '/v1/parse'
     && url.pathname !== '/v1/source/verify'
@@ -643,19 +886,31 @@ export async function handleProxyRequest(
     return handleScrape(request, scrapeAccess, completionStartedAt);
   }
 
-  const access = await enforceRequestAccess(request, env);
+  if (url.pathname === '/v1/generation/seal') {
+    const sealAccess = await authenticateUtilityRequest(request, env);
+    if (sealAccess instanceof Response) {
+      return sealAccess;
+    }
+    return handleGenerationSeal(request, sealAccess, env);
+  }
+
+  if (url.pathname === '/v1/parse') {
+    const access = await enforceRequestAccess(request, env);
+    if (access instanceof Response) {
+      return access;
+    }
+    const response = await handleParse(request);
+    if (response.ok) {
+      await recordRequestUsage(access, env);
+    }
+    return response;
+  }
+
+  const access = await authenticateRequestAccess(request, env);
   if (access instanceof Response) {
     return access;
   }
   const context = access;
-
-  if (url.pathname === '/v1/parse') {
-    const response = await handleParse(request);
-    if (response.ok) {
-      await recordRequestUsage(context, env);
-    }
-    return response;
-  }
 
   const { authType, byokKey, deviceId, requestId } = context;
 
@@ -692,6 +947,13 @@ export async function handleProxyRequest(
     return json(400, { error: 'Malformed operation context' });
   }
 
+  if (!operation) {
+    const throttleResponse = await throttleGenerationRequest(context, env);
+    if (throttleResponse) {
+      return throttleResponse;
+    }
+  }
+
   const payload = normalizePayload(parsed);
   if (!payload) {
     return json(400, { error: 'Malformed payload' });
@@ -716,94 +978,138 @@ export async function handleProxyRequest(
   }
 
   const now = Date.now();
-  const bodyHash = hashBody(bodyText);
+  const bodyHash = await versionedSha256(bodyText);
+  const legacyBodyHash = legacyDjb2Hash(bodyText);
+  const operationAccounting = operation
+    ? {
+        operation,
+        semanticDigest: await sha256Hex(canonicalSemanticPayload(payload)),
+      }
+    : undefined;
 
-  // the gate-ordering correction (restored replay-before-routing): beginRequest runs
-  // BEFORE resolveProviderRoute. beginRequest's replay kinds (slot-busy,
-  // conflict, in-progress, cached) and its quota-exceeded verdict have ZERO
-  // dependence on provider routing and must short-circuit with the SAME
-  // response regardless of whether routing would succeed on THIS attempt —
-  // this is what the earlier code did (routing resolved after slot +
-  // idempotency, before quota) and what the attempt-accounting contract requires ("only
-  // requests that reach transport.* upstream work count",
-  // The branch briefly hoisted routing above
-  // beginRequest entirely, which broke a retry's byte-compatible replay
-  // verdict whenever routing happened to fail on the retry (BYOK key
-  // dropped, env secret transiently unset) — see the routing-failure correction.
-  //
-  // Routing now resolves ONLY in the 'ok' branch below. A routing throw
-  // there finalizes via the 'not-attempted' outcome , which atomically
-  // refunds the quota charge beginRequest just made, deletes the
-  // idempotency claim, and releases the slot — so a corrected retry of the
-  // same requestId runs fresh rather than replaying a stale verdict, and no
-  // attempt is ever recorded for a request that never reached upstream.
-  let gate: BeginRequestResult;
-  try {
-    gate = await beginRequest(
-      deviceId,
-      {
-        authType,
-        ip: context.clientIp,
-        adminBypass: Boolean(context.adminBypass),
-        requestId,
-        bodyHash,
-        now,
-      },
-      env.DEVICE_GUARD,
-    );
-  } catch (error) {
-    console.error({
-      event: 'attempt_accounting_error',
-      authType,
-      requestId,
-      ...summarizeCompletionError(error),
-    });
-    return json(500, { error: 'Rate limit accounting failed' });
-  }
-
-  switch (gate.kind) {
-    case 'slot-busy':
-      return json(429, {
-        error: 'Only one concurrent generation is allowed per device',
-      });
-    case 'replay-conflict':
-      return json(409, { error: 'Idempotency key conflict for different payload' });
-    case 'replay-in-progress':
-      return json(202, { status: 'in_progress' });
-    case 'replay-cached':
-      return json(200, gate.response);
-    case 'quota-exceeded':
-      return json(
-        429,
-        { error: 'Rate limited', details: gate.reason },
-        gate.retryAfterSeconds ? { 'Retry-After': String(gate.retryAfterSeconds) } : undefined,
+  // Authentication and closed payload validation have completed before this
+  // point. Operation-aware requests use their logical generation gate;
+  // operation-absent clients stay on the legacy per-request gate. Both gates
+  // run before provider routing so cached/in-progress/conflict verdicts never
+  // depend on provider credentials being available during a retry.
+  if (operationAccounting) {
+    let gate: BeginGenerationOperationResult;
+    try {
+      gate = await beginGenerationOperation(
+        deviceId,
+        {
+          authType,
+          ip: context.clientIp,
+          adminBypass: Boolean(context.adminBypass),
+          requestId: operationAccounting.operation.requestId,
+          bodyHash,
+          legacyBodyHash,
+          semanticDigest: operationAccounting.semanticDigest,
+          operation: operationAccounting.operation,
+          now,
+        },
+        env.DEVICE_GUARD,
       );
-    case 'ok':
-      break;
+    } catch (error) {
+      console.error({
+        event: 'generation_operation_accounting_error',
+        authType,
+        requestId,
+        ...summarizeCompletionError(error),
+      });
+      return json(500, { error: 'Generation operation accounting failed' });
+    }
+
+    const gateResponse = generationOperationGateResponse(gate);
+    if (gateResponse) {
+      return gateResponse;
+    }
+  } else {
+    let gate: BeginRequestResult;
+    try {
+      gate = await beginRequest(
+        deviceId,
+        {
+          authType,
+          ip: context.clientIp,
+          adminBypass: Boolean(context.adminBypass),
+          requestId,
+          bodyHash,
+          legacyBodyHash,
+          now,
+        },
+        env.DEVICE_GUARD,
+      );
+    } catch (error) {
+      console.error({
+        event: 'attempt_accounting_error',
+        authType,
+        requestId,
+        ...summarizeCompletionError(error),
+      });
+      return json(500, { error: 'Rate limit accounting failed' });
+    }
+
+    switch (gate.kind) {
+      case 'slot-busy':
+        return json(429, {
+          error: 'Only one concurrent generation is allowed per device',
+        });
+      case 'replay-conflict':
+        return json(409, { error: 'Idempotency key conflict for different payload' });
+      case 'replay-in-progress':
+        return json(202, { status: 'in_progress' });
+      case 'replay-cached':
+        return json(200, gate.response);
+      case 'quota-exceeded':
+        return json(
+          429,
+          { error: 'Rate limited', details: gate.reason },
+          gate.retryAfterSeconds ? { 'Retry-After': String(gate.retryAfterSeconds) } : undefined,
+        );
+      case 'ok':
+        break;
+    }
   }
 
-  // resolveProviderRoute is the sole local-throw surface between here and
-  // the first transport.* call — it throws with ZERO upstream work for a
-  // BYOK request without X-BYOK-Key or a proxy-auth provider whose env key
-  // is unset. beginRequest already committed above , so a throw here
-  // must finalize as 'not-attempted' rather than leave the guard wedged.
+  // resolveProviderRoute is the sole local-throw surface between admission
+  // and the first transport call. A routing failure did no upstream work, so
+  // finalize it as not-attempted through the same gate that admitted it.
   let providerRoute: ProviderRoute;
   try {
     providerRoute = resolveProviderRoute(payload.providerId, authType, byokKey, env);
   } catch (error) {
-    await finalizeCompleteRequestResilient(
-      deviceId,
-      {
-        adminBypass: Boolean(context.adminBypass),
-        requestId,
-        outcome: 'not-attempted',
-        authType,
-        ip: context.clientIp,
-        now,
-      },
-      env,
-      { outcome: 'not-attempted', requestId },
-    );
+    if (operationAccounting) {
+      await finalizeGenerationOperationResilient(
+        deviceId,
+        {
+          adminBypass: Boolean(context.adminBypass),
+          requestId: operationAccounting.operation.requestId,
+          semanticDigest: operationAccounting.semanticDigest,
+          operation: operationAccounting.operation,
+          outcome: 'not-attempted',
+          authType,
+          ip: context.clientIp,
+          now: Date.now(),
+        },
+        env,
+        { outcome: 'not-attempted', requestId: operationAccounting.operation.requestId },
+      );
+    } else {
+      await finalizeCompleteRequestResilient(
+        deviceId,
+        {
+          adminBypass: Boolean(context.adminBypass),
+          requestId,
+          outcome: 'not-attempted',
+          authType,
+          ip: context.clientIp,
+          now,
+        },
+        env,
+        { outcome: 'not-attempted', requestId },
+      );
+    }
     const summary = logCompletionError({
       error,
       payload,
@@ -820,20 +1126,9 @@ export async function handleProxyRequest(
 
   let streamingResponse = false;
 
-  // One outcome marker per request: a completion may only be finalized success
-  // OR failure, never both. Guards the non-streaming success->post-success-throw
-  // path (where the catch would otherwise also fire) and the streaming path's
-  // multiple exit points. completeRequestOnce also finalizes the DeviceGuardDO
-  // side (idempotency entry + concurrency slot) in the SAME call — replacing the
-  // earlier code's separate leaveActiveRequest/idempotencyStore.set/cleanupStream
-  // call sites, which are no longer needed: DeviceGuardDO's completeRequest is
-  // itself idempotent, so a redundant call here is a safe no-op.
-  //
-  // the request-finalization correction: the guard is set BEFORE the finalize RPC resolves
-  // (so the non-streaming success->catch path's redundant call is still a
-  // no-op), but the RPC leg itself goes through finalizeCompleteRequestResilient
-  // so a rejection can never propagate into the caller — an already-decided
-  // 200/streaming response must never be corrupted into a 500 by a lost finalize.
+  // A completion may only be finalized as success OR failure, never both.
+  // The marker is set before the resilient RPC so a post-success throw cannot
+  // overwrite a successful logical or legacy completion with a failure.
   let attemptOutcomeMarked = false;
   const completeRequestOnce = async (outcome: AttemptOutcome, response?: ProxyCompletionResponse): Promise<void> => {
     if (attemptOutcomeMarked) {
@@ -841,12 +1136,28 @@ export async function handleProxyRequest(
     }
     attemptOutcomeMarked = true;
     logCompletionAttempt(context, outcome);
-    await finalizeCompleteRequestResilient(
-      deviceId,
-      { adminBypass: Boolean(context.adminBypass), requestId, response },
-      env,
-      { outcome, requestId },
-    );
+    if (operationAccounting) {
+      await finalizeGenerationOperationResilient(
+        deviceId,
+        {
+          adminBypass: Boolean(context.adminBypass),
+          requestId: operationAccounting.operation.requestId,
+          semanticDigest: operationAccounting.semanticDigest,
+          operation: operationAccounting.operation,
+          response,
+          now: Date.now(),
+        },
+        env,
+        { outcome, requestId: operationAccounting.operation.requestId },
+      );
+    } else {
+      await finalizeCompleteRequestResilient(
+        deviceId,
+        { adminBypass: Boolean(context.adminBypass), requestId, response },
+        env,
+        { outcome, requestId },
+      );
+    }
   };
 
   try {

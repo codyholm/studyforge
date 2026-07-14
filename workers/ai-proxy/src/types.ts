@@ -1,9 +1,14 @@
 import type {
+  BeginGenerationOperationInput,
+  BeginGenerationOperationResult,
   BeginRequestInput,
   BeginRequestResult,
+  CompleteGenerationOperationInput,
   CompleteRequestInput,
   GuardRateInput,
   GuardRateVerdict,
+  SealGenerationManifestInput,
+  SealGenerationManifestResult,
 } from './device-guard-do.js';
 
 export type AuthType = 'free' | 'credits' | 'byok';
@@ -32,6 +37,7 @@ export interface SqlStorage {
 
 export interface DurableObjectStorage {
   sql: SqlStorage;
+  transactionSync<T>(closure: () => T): T;
 }
 
 /** Minimal shape of the `ctx` a Durable Object constructor receives. */
@@ -46,7 +52,14 @@ export interface DurableObjectId {
 /** RPC surface exposed by DeviceGuardDO — only the methods callers invoke. */
 export interface DurableObjectStub {
   beginRequest(input: BeginRequestInput): Promise<BeginRequestResult>;
+  beginGenerationOperation(
+    input: BeginGenerationOperationInput,
+  ): Promise<BeginGenerationOperationResult>;
+  sealGenerationManifest(
+    input: SealGenerationManifestInput,
+  ): Promise<SealGenerationManifestResult>;
   completeRequest(input: CompleteRequestInput): Promise<void>;
+  completeGenerationOperation(input: CompleteGenerationOperationInput): Promise<void>;
   checkRateLimit(input: GuardRateInput): Promise<GuardRateVerdict>;
   recordUsage(input: GuardRateInput): Promise<void>;
   checkAndRecordSourceVerification(input: GuardRateInput): Promise<GuardRateVerdict>;

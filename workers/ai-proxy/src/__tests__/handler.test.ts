@@ -420,13 +420,7 @@ describe('handleProxyRequest', () => {
       const res = await handleProxyRequest(req, defaultEnv);
 
       expect(res.status).toBe(400);
-      // Existing access checks remain ahead of body parsing and validation.
-      expect(rateLimit.checkRateLimit).toHaveBeenCalledWith(
-        'test-device',
-        'byok',
-        undefined,
-        undefined,
-      );
+      expect(rateLimit.checkRateLimit).not.toHaveBeenCalled();
       expect(rateLimit.beginRequest).not.toHaveBeenCalled();
       expect(rateLimit.completeRequest).not.toHaveBeenCalled();
       expect(rateLimit.recordUsage).not.toHaveBeenCalled();
@@ -455,7 +449,7 @@ describe('handleProxyRequest', () => {
       const res = await handleProxyRequest(req, defaultEnv);
 
       expect(res.status).toBe(400);
-      expect(rateLimit.checkRateLimit).toHaveBeenCalledTimes(1);
+      expect(rateLimit.checkRateLimit).not.toHaveBeenCalled();
       expect(rateLimit.beginRequest).not.toHaveBeenCalled();
       expect(rateLimit.completeRequest).not.toHaveBeenCalled();
       expect(completeSpy).not.toHaveBeenCalled();
@@ -481,7 +475,7 @@ describe('handleProxyRequest', () => {
       const res = await handleProxyRequest(req, defaultEnv);
 
       expect(res.status).toBe(400);
-      expect(rateLimit.checkRateLimit).toHaveBeenCalledTimes(1);
+      expect(rateLimit.checkRateLimit).not.toHaveBeenCalled();
       expect(rateLimit.beginRequest).not.toHaveBeenCalled();
       expect(rateLimit.completeRequest).not.toHaveBeenCalled();
     });
@@ -507,26 +501,21 @@ describe('handleProxyRequest', () => {
       expect(rateLimit.beginRequest).not.toHaveBeenCalled();
     });
 
-    it('keeps access throttling ahead of malformed operation parsing', async () => {
+    it('keeps legacy access throttling ahead of operation-absent payload validation', async () => {
       vi.mocked(rateLimit.checkRateLimit).mockResolvedValueOnce({
         allowed: false,
         reason: 'Hourly rate limit exceeded.',
         retryAfterSeconds: 41,
       });
       const req = createRequest({
-        headers: { 'X-Request-ID': 'request:access-first' },
-        body: {
-          providerId: 'anthropic',
-          modelId: 'claude-sonnet',
-          request: { messages: [{ role: 'user', content: 'Hello' }] },
-          operation: { phase: 'planning' },
-        },
+        body: { providerId: 'anthropic' },
       });
 
       const res = await handleProxyRequest(req, defaultEnv);
 
       expect(res.status).toBe(429);
       expect(res.headers.get('Retry-After')).toBe('41');
+      expect(rateLimit.checkRateLimit).toHaveBeenCalledWith('test-device', 'byok', undefined, undefined);
       expect(rateLimit.beginRequest).not.toHaveBeenCalled();
     });
 

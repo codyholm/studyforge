@@ -288,6 +288,9 @@ vi.mock('../rate-limit.js', () => ({
   // concurrency, quota) override these per-test — see useRealAccountingGate.
   beginRequest: vi.fn().mockResolvedValue({ kind: 'ok' }),
   completeRequest: vi.fn().mockResolvedValue(undefined),
+  beginGenerationOperation: vi.fn().mockResolvedValue({ kind: 'execute' }),
+  completeGenerationOperation: vi.fn().mockResolvedValue(undefined),
+  sealGenerationManifest: vi.fn().mockResolvedValue({ kind: 'sealed' }),
   recordUsage: vi.fn(),
 }));
 
@@ -402,6 +405,9 @@ describe('handleProxyRequest', () => {
     // default every test so real-gate overrides never leak across tests.
     vi.mocked(rateLimit.beginRequest).mockResolvedValue({ kind: 'ok' });
     vi.mocked(rateLimit.completeRequest).mockResolvedValue(undefined);
+    vi.mocked(rateLimit.beginGenerationOperation).mockResolvedValue({ kind: 'execute' });
+    vi.mocked(rateLimit.completeGenerationOperation).mockResolvedValue(undefined);
+    vi.mocked(rateLimit.sealGenerationManifest).mockResolvedValue({ kind: 'sealed' });
     vi.mocked(dnsResolve.resolveHostIps).mockResolvedValue([]);
   });
 

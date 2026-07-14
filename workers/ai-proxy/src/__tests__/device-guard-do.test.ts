@@ -1,16 +1,285 @@
 import { describe, it, expect } from 'vitest';
 import {
+  coreBeginGenerationOperation,
   coreBeginRequest,
   coreCheckAndRecordSourceVerification,
   coreCheckRateLimit,
+  coreCompleteGenerationOperation,
   coreCompleteRequest,
   coreRecordUsage,
+  coreSealGenerationManifest,
 } from '../device-guard-do.js';
+import type { ProxyCompletionResponse } from '../types.js';
 import { MemoryGuardStorage, createBarrier, createFakeDeviceGuard } from './fake-device-guard.js';
 
 // A fixed instant so window keys are deterministic across a test.
 const NOW = 1_700_000_000_000;
 const WINDOW = Math.floor(NOW / 3_600_000);
+
+const PLANNING_CALL_LIMIT = 8;
+const SLOT_STALENESS_MS = 10 * 60 * 1_000;
+const PHYSICAL_REPLAY_TTL_MS = 24 * 60 * 60 * 1_000;
+const OPERATION_EXPIRY_MS = 30 * 24 * 60 * 60 * 1_000;
+const GENERATION_ID = '11111111-1111-4111-8111-111111111111';
+const SECOND_GENERATION_ID = '22222222-2222-4222-8222-222222222222';
+const MANIFEST_HASH = 'a'.repeat(64);
+const ORDERED_MILESTONE_IDS = [
+  'outline',
+  'study-1',
+  'study-2',
+  'study-3',
+  'study-4',
+  'study-5',
+  'finalize',
+] as const;
+const CACHED_RESPONSE: ProxyCompletionResponse = {
+  content: 'cached response',
+  usage: { inputTokens: 12, outputTokens: 8 },
+  finishReason: 'stop',
+};
+
+type TestAuthType = 'free' | 'credits' | 'byok';
+
+interface PlanningInputOptions {
+  generationId?: string;
+  requestId?: string;
+  bodyHash?: string;
+  semanticDigest?: string;
+  planningOrdinal?: number;
+  attempt?: number;
+  maxAttempts?: number;
+  authType?: TestAuthType;
+  now?: number;
+}
+
+interface MilestoneInputOptions {
+  generationId?: string;
+  requestId?: string;
+  bodyHash?: string;
+  semanticDigest?: string;
+  manifestHash: string;
+  milestoneId?: string;
+  milestoneOrdinal?: number;
+  milestoneCount?: number;
+  attempt?: number;
+  maxAttempts?: number;
+  authType?: TestAuthType;
+  now?: number;
+}
+
+function semanticDigest(value: number): string {
+  return value.toString(16).padStart(64, '0');
+}
+
+function planningInput(options: PlanningInputOptions = {}) {
+  const requestId = options.requestId ?? 'planning-request-0';
+  const planningOrdinal = options.planningOrdinal ?? 0;
+  const attempt = options.attempt ?? 0;
+
+  return {
+    authType: options.authType ?? ('byok' as const),
+    now: options.now ?? NOW,
+    adminBypass: false,
+    requestId,
+    bodyHash: options.bodyHash ?? `body-${requestId}`,
+    semanticDigest:
+      options.semanticDigest ?? semanticDigest(100 + planningOrdinal * 10 + attempt),
+    operation: {
+      phase: 'planning' as const,
+      generationId: options.generationId ?? GENERATION_ID,
+      requestId,
+      planningOrdinal,
+      attempt,
+      maxAttempts: options.maxAttempts ?? 2,
+    },
+  };
+}
+
+function milestoneInput(options: MilestoneInputOptions) {
+  const requestId = options.requestId ?? 'milestone-request-0';
+  const milestoneOrdinal = options.milestoneOrdinal ?? 1;
+  const attempt = options.attempt ?? 0;
+
+  return {
+    authType: options.authType ?? ('byok' as const),
+    now: options.now ?? NOW,
+    adminBypass: false,
+    requestId,
+    bodyHash: options.bodyHash ?? `body-${requestId}`,
+    semanticDigest:
+      options.semanticDigest ?? semanticDigest(1_000 + milestoneOrdinal * 10 + attempt),
+    operation: {
+      phase: 'milestone' as const,
+      generationId: options.generationId ?? GENERATION_ID,
+      requestId,
+      manifestHash: options.manifestHash,
+      milestoneId:
+        options.milestoneId
+        ?? ORDERED_MILESTONE_IDS[milestoneOrdinal]
+        ?? `milestone-${milestoneOrdinal}`,
+      milestoneOrdinal,
+      milestoneCount: options.milestoneCount ?? ORDERED_MILESTONE_IDS.length,
+      attempt,
+      maxAttempts: options.maxAttempts ?? 2,
+    },
+  };
+}
+
+function legacyDjb2Hash(value: string): string {
+  let hash = 5_381;
+  for (let index = 0; index < value.length; index += 1) {
+    hash = ((hash << 5) + hash) + value.charCodeAt(index);
+    hash |= 0;
+  }
+  return String(hash >>> 0);
+}
+
+async function versionedSha256(value: string): Promise<string> {
+  const bytes = new TextEncoder().encode(value);
+  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  const hex = Array.from(new Uint8Array(digest), (byte) =>
+    byte.toString(16).padStart(2, '0'),
+  ).join('');
+
+  return `sha256:${hex}`;
+}
+
+function completeGenerationOperation(
+  storage: MemoryGuardStorage,
+  input: ReturnType<typeof planningInput> | ReturnType<typeof milestoneInput>,
+  response = CACHED_RESPONSE,
+): void {
+  coreCompleteGenerationOperation(storage, {
+    now: input.now + 1,
+    adminBypass: input.adminBypass,
+    requestId: input.requestId,
+    semanticDigest: input.semanticDigest,
+    operation: input.operation,
+    response,
+  });
+}
+
+function failGenerationOperation(
+  storage: MemoryGuardStorage,
+  input: ReturnType<typeof planningInput> | ReturnType<typeof milestoneInput>,
+): void {
+  coreCompleteGenerationOperation(storage, {
+    now: input.now + 1,
+    adminBypass: input.adminBypass,
+    requestId: input.requestId,
+    semanticDigest: input.semanticDigest,
+    operation: input.operation,
+  });
+}
+
+type StorageMutation =
+  | 'incrementWindowCount'
+  | 'setGenerationOperation'
+  | 'setGenerationMilestones'
+  | 'setMilestoneAttempt'
+  | 'setSlotOccupant'
+  | 'setIdempotencyEntry';
+
+class FaultInjectingStorage extends MemoryGuardStorage {
+  private fault: StorageMutation | undefined;
+
+  armFaultAfter(mutation: StorageMutation): void {
+    this.fault = mutation;
+  }
+
+  private throwAfterMutation(mutation: StorageMutation): void {
+    if (this.fault !== mutation) {
+      return;
+    }
+
+    this.fault = undefined;
+    // Fail after persistence so a passing test proves rollback, rather than
+    // merely proving that an exception before the first write is harmless.
+    throw new Error(`injected storage fault after ${mutation}`);
+  }
+
+  override incrementWindowCount(key: string, window: number): void {
+    super.incrementWindowCount(key, window);
+    this.throwAfterMutation('incrementWindowCount');
+  }
+
+  override setGenerationOperation(
+    operation: Parameters<MemoryGuardStorage['setGenerationOperation']>[0],
+  ): void {
+    super.setGenerationOperation(operation);
+    this.throwAfterMutation('setGenerationOperation');
+  }
+
+  override setGenerationMilestones(
+    generationId: string,
+    milestones: Parameters<MemoryGuardStorage['setGenerationMilestones']>[1],
+  ): boolean {
+    const stored = super.setGenerationMilestones(generationId, milestones);
+    if (stored) {
+      this.throwAfterMutation('setGenerationMilestones');
+    }
+    return stored;
+  }
+
+  override setMilestoneAttempt(
+    attempt: Parameters<MemoryGuardStorage['setMilestoneAttempt']>[0],
+  ): void {
+    super.setMilestoneAttempt(attempt);
+    this.throwAfterMutation('setMilestoneAttempt');
+  }
+
+  override setSlotOccupant(occupant: string | undefined, acquiredAt?: number): void {
+    super.setSlotOccupant(occupant, acquiredAt);
+    this.throwAfterMutation('setSlotOccupant');
+  }
+
+  override setIdempotencyEntry(
+    requestId: string,
+    entry: Parameters<MemoryGuardStorage['setIdempotencyEntry']>[1],
+  ): void {
+    super.setIdempotencyEntry(requestId, entry);
+    this.throwAfterMutation('setIdempotencyEntry');
+  }
+}
+
+async function admitAndSealGeneration(
+  storage: MemoryGuardStorage,
+  options: {
+    generationId?: string;
+    authType?: TestAuthType;
+    now?: number;
+    milestoneIds?: readonly string[];
+    maxAttempts?: number;
+  } = {},
+): Promise<string> {
+  const generationId = options.generationId ?? GENERATION_ID;
+  const now = options.now ?? NOW;
+  const milestoneIds = options.milestoneIds ?? ORDERED_MILESTONE_IDS;
+  const planning = planningInput({
+    generationId,
+    authType: options.authType,
+    now,
+    requestId: `planning-${generationId}`,
+  });
+
+  expect(coreBeginGenerationOperation(storage, planning)).toEqual({ kind: 'execute' });
+  completeGenerationOperation(storage, planning);
+
+  await expect(
+    coreSealGenerationManifest(storage, {
+      now: now + 2,
+      generationId,
+      requestId: `seal-${generationId}`,
+      bodyHash: `seal-body-${generationId}`,
+      manifestHash: MANIFEST_HASH,
+      milestoneIds: [...milestoneIds],
+      milestoneCount: milestoneIds.length,
+      maxAttempts: options.maxAttempts ?? 2,
+    }),
+  ).resolves.toEqual({ kind: 'sealed' });
+
+  return MANIFEST_HASH;
+}
 
 describe('DeviceGuardDO core logic', () => {
   // ---------------------------------------------------------------------
@@ -422,6 +691,939 @@ describe('DeviceGuardDO core logic', () => {
       const [a, b] = await Promise.all([racedBegin('device-a'), racedBegin('device-b')]);
       expect(a).toEqual({ kind: 'ok' });
       expect(b).toEqual({ kind: 'ok' });
+    });
+  });
+
+  describe('generation-scoped accounting contracts', () => {
+    it('charges one hourly admission across five milestones and two allowed attempts', async () => {
+      const storage = new MemoryGuardStorage();
+      const manifestHash = await admitAndSealGeneration(storage, { authType: 'free' });
+      const providerMilestoneIds = ORDERED_MILESTONE_IDS.slice(1, -1);
+
+      for (const [index, milestoneId] of providerMilestoneIds.entries()) {
+        const milestoneOrdinal = index + 1;
+        const firstAttempt = milestoneInput({
+          manifestHash,
+          milestoneId,
+          milestoneOrdinal,
+          requestId: `milestone-${milestoneOrdinal}-attempt-0`,
+          authType: 'free',
+          now: NOW + 10 + index * 10,
+        });
+
+        expect(coreBeginGenerationOperation(storage, firstAttempt)).toEqual({ kind: 'execute' });
+
+        if (index === 0) {
+          failGenerationOperation(storage, firstAttempt);
+
+          const retry = milestoneInput({
+            manifestHash,
+            milestoneId,
+            milestoneOrdinal,
+            attempt: 1,
+            requestId: `milestone-${milestoneOrdinal}-attempt-1`,
+            authType: 'free',
+            now: firstAttempt.now + 2,
+          });
+          expect(coreBeginGenerationOperation(storage, retry)).toEqual({ kind: 'execute' });
+          completeGenerationOperation(storage, retry);
+        } else {
+          completeGenerationOperation(storage, firstAttempt);
+        }
+      }
+
+      expect(storage.getWindowCount(`generation:free:${WINDOW}`)).toBe(1);
+    });
+
+    it('charges different generation IDs separately and rejects quota at admission', () => {
+      const creditsStorage = new MemoryGuardStorage();
+      const first = planningInput({
+        generationId: GENERATION_ID,
+        requestId: 'credits-generation-1',
+        authType: 'credits',
+      });
+      const second = planningInput({
+        generationId: SECOND_GENERATION_ID,
+        requestId: 'credits-generation-2',
+        authType: 'credits',
+      });
+
+      expect(coreBeginGenerationOperation(creditsStorage, first)).toEqual({ kind: 'execute' });
+      completeGenerationOperation(creditsStorage, first);
+      expect(coreBeginGenerationOperation(creditsStorage, second)).toEqual({ kind: 'execute' });
+      completeGenerationOperation(creditsStorage, second);
+      expect(creditsStorage.getWindowCount(`generation:credits:${WINDOW}`)).toBe(2);
+
+      const freeStorage = new MemoryGuardStorage();
+      const admitted = planningInput({
+        generationId: GENERATION_ID,
+        requestId: 'free-generation-1',
+        authType: 'free',
+      });
+      const rejected = planningInput({
+        generationId: SECOND_GENERATION_ID,
+        requestId: 'free-generation-2',
+        authType: 'free',
+      });
+
+      expect(coreBeginGenerationOperation(freeStorage, admitted)).toEqual({ kind: 'execute' });
+      completeGenerationOperation(freeStorage, admitted);
+      expect(coreBeginGenerationOperation(freeStorage, rejected)).toMatchObject({
+        kind: 'quota_exceeded',
+      });
+      expect(freeStorage.getWindowCount(`generation:free:${WINDOW}`)).toBe(1);
+    });
+
+    it.each([
+      { admittedAuthType: 'byok', conflictingAuthType: 'free' },
+      { admittedAuthType: 'free', conflictingAuthType: 'byok' },
+      { admittedAuthType: 'credits', conflictingAuthType: 'free' },
+    ] as const)(
+      'keeps an admitted generation on $admittedAuthType when a later call claims $conflictingAuthType',
+      async ({ admittedAuthType, conflictingAuthType }) => {
+        const storage = new MemoryGuardStorage();
+        const admitted = planningInput({
+          authType: admittedAuthType,
+          requestId: `admitted-${admittedAuthType}`,
+        });
+
+        expect(coreBeginGenerationOperation(storage, admitted)).toEqual({ kind: 'execute' });
+        completeGenerationOperation(storage, admitted);
+        const admittedOperation = storage.getGenerationOperation(GENERATION_ID);
+
+        const conflicting = planningInput({
+          authType: conflictingAuthType,
+          planningOrdinal: 1,
+          requestId: `conflicting-${conflictingAuthType}`,
+          now: NOW + 2,
+        });
+        expect(coreBeginGenerationOperation(storage, conflicting)).toEqual({ kind: 'conflict' });
+
+        expect(storage.getGenerationOperation(GENERATION_ID)).toEqual(admittedOperation);
+        expect(storage.getIdempotencyEntry(conflicting.requestId)).toBeUndefined();
+        expect(storage.getSlot()).toBeUndefined();
+        expect(storage.getWindowCount(`generation:${admittedAuthType}:${WINDOW}`)).toBe(1);
+        expect(storage.getWindowCount(`generation:${conflictingAuthType}:${WINDOW}`)).toBe(0);
+
+        await expect(
+          coreSealGenerationManifest(storage, {
+            now: NOW + 3,
+            generationId: GENERATION_ID,
+            requestId: `auth-seal-${admittedAuthType}`,
+            bodyHash: `auth-seal-body-${admittedAuthType}`,
+            manifestHash: MANIFEST_HASH,
+            milestoneIds: [...ORDERED_MILESTONE_IDS],
+            milestoneCount: ORDERED_MILESTONE_IDS.length,
+            maxAttempts: 2,
+          }),
+        ).resolves.toEqual({ kind: 'sealed' });
+        const sealedOperation = storage.getGenerationOperation(GENERATION_ID);
+        const conflictingMilestone = milestoneInput({
+          authType: conflictingAuthType,
+          manifestHash: MANIFEST_HASH,
+          requestId: `conflicting-milestone-${conflictingAuthType}`,
+          now: NOW + 4,
+        });
+        const conflictingAttemptKey = {
+          generationId: GENERATION_ID,
+          milestoneId: conflictingMilestone.operation.milestoneId,
+          milestoneOrdinal: conflictingMilestone.operation.milestoneOrdinal,
+          attempt: conflictingMilestone.operation.attempt,
+        };
+
+        expect(coreBeginGenerationOperation(storage, conflictingMilestone)).toEqual({
+          kind: 'conflict',
+        });
+        expect(storage.getGenerationOperation(GENERATION_ID)).toEqual(sealedOperation);
+        expect(storage.getMilestoneAttempt(conflictingAttemptKey)).toBeUndefined();
+        expect(storage.getIdempotencyEntry(conflictingMilestone.requestId)).toBeUndefined();
+        expect(storage.getSlot()).toBeUndefined();
+      },
+    );
+
+    it('allows only the fixed planning-call budget before a manifest is sealed', () => {
+      const storage = new MemoryGuardStorage();
+
+      for (let planningOrdinal = 0; planningOrdinal < PLANNING_CALL_LIMIT; planningOrdinal += 1) {
+        const planning = planningInput({
+          planningOrdinal,
+          requestId: `planning-${planningOrdinal}`,
+          now: NOW + planningOrdinal * 2,
+        });
+        expect(coreBeginGenerationOperation(storage, planning)).toEqual({ kind: 'execute' });
+        completeGenerationOperation(storage, planning);
+      }
+
+      const overLimit = planningInput({
+        planningOrdinal: PLANNING_CALL_LIMIT - 1,
+        attempt: 1,
+        requestId: 'planning-over-limit',
+        now: NOW + PLANNING_CALL_LIMIT * 2,
+      });
+      expect(coreBeginGenerationOperation(storage, overLimit)).toMatchObject({ kind: 'conflict' });
+      expect(storage.getWindowCount(`generation:byok:${WINDOW}`)).toBe(1);
+    });
+
+    it('seals ordered membership once, replays an identical seal, and conflicts on changes', async () => {
+      const storage = new MemoryGuardStorage();
+      const planning = planningInput();
+      expect(coreBeginGenerationOperation(storage, planning)).toEqual({ kind: 'execute' });
+      completeGenerationOperation(storage, planning);
+
+      const manifestHash = MANIFEST_HASH;
+      const seal = {
+        now: NOW + 2,
+        generationId: GENERATION_ID,
+        requestId: 'seal-request-1',
+        bodyHash: 'seal-body-1',
+        manifestHash,
+        milestoneIds: [...ORDERED_MILESTONE_IDS],
+        milestoneCount: ORDERED_MILESTONE_IDS.length,
+        maxAttempts: 2,
+      };
+
+      await expect(coreSealGenerationManifest(storage, seal)).resolves.toEqual({ kind: 'sealed' });
+      await expect(
+        coreSealGenerationManifest(storage, {
+          ...seal,
+          requestId: 'seal-request-2',
+          bodyHash: 'seal-body-2',
+        }),
+      ).resolves.toEqual({ kind: 'replay' });
+
+      const reordered = [...ORDERED_MILESTONE_IDS];
+      [reordered[1], reordered[2]] = [reordered[2], reordered[1]];
+      await expect(
+        coreSealGenerationManifest(storage, {
+          ...seal,
+          requestId: 'seal-request-reordered',
+          bodyHash: 'seal-body-reordered',
+          milestoneIds: reordered,
+        }),
+      ).resolves.toMatchObject({ kind: 'conflict' });
+
+      await expect(
+        coreSealGenerationManifest(storage, {
+          ...seal,
+          requestId: 'seal-request-metadata',
+          bodyHash: 'seal-body-metadata',
+          maxAttempts: 3,
+        }),
+      ).resolves.toMatchObject({ kind: 'conflict' });
+    });
+
+    it('rejects duplicate manifest membership before creating ambiguous rows', async () => {
+      const storage = new MemoryGuardStorage();
+      const planning = planningInput();
+      expect(coreBeginGenerationOperation(storage, planning)).toEqual({ kind: 'execute' });
+      completeGenerationOperation(storage, planning);
+
+      const duplicateIds = ['outline', 'study-1', 'study-1', 'finalize'];
+      const manifestHash = MANIFEST_HASH;
+      await expect(
+        coreSealGenerationManifest(storage, {
+          now: NOW + 2,
+          generationId: GENERATION_ID,
+          requestId: 'seal-duplicate',
+          bodyHash: 'seal-duplicate-body',
+          manifestHash,
+          milestoneIds: duplicateIds,
+          milestoneCount: duplicateIds.length,
+          maxAttempts: 2,
+        }),
+      ).resolves.toMatchObject({ kind: 'conflict' });
+    });
+
+    it('enforces seal, manifest metadata, membership, ordinal, and attempt bounds', async () => {
+      const storage = new MemoryGuardStorage();
+      const manifestHash = MANIFEST_HASH;
+      const planning = planningInput();
+      expect(coreBeginGenerationOperation(storage, planning)).toEqual({ kind: 'execute' });
+      completeGenerationOperation(storage, planning);
+
+      expect(
+        coreBeginGenerationOperation(
+          storage,
+          milestoneInput({ manifestHash, requestId: 'milestone-before-seal' }),
+        ),
+      ).toMatchObject({ kind: 'conflict' });
+
+      await expect(
+        coreSealGenerationManifest(storage, {
+          now: NOW + 2,
+          generationId: GENERATION_ID,
+          requestId: 'seal-enforcement',
+          bodyHash: 'seal-enforcement-body',
+          manifestHash,
+          milestoneIds: [...ORDERED_MILESTONE_IDS],
+          milestoneCount: ORDERED_MILESTONE_IDS.length,
+          maxAttempts: 2,
+        }),
+      ).resolves.toEqual({ kind: 'sealed' });
+
+      expect(
+        coreBeginGenerationOperation(
+          storage,
+          milestoneInput({
+            manifestHash,
+            milestoneId: 'not-in-manifest',
+            milestoneOrdinal: 1,
+            requestId: 'milestone-unknown',
+          }),
+        ),
+      ).toMatchObject({ kind: 'conflict' });
+      expect(
+        coreBeginGenerationOperation(
+          storage,
+          milestoneInput({
+            manifestHash,
+            milestoneId: 'study-1',
+            milestoneOrdinal: 2,
+            requestId: 'milestone-wrong-ordinal',
+          }),
+        ),
+      ).toMatchObject({ kind: 'conflict' });
+      expect(
+        coreBeginGenerationOperation(
+          storage,
+          milestoneInput({
+            manifestHash,
+            requestId: 'milestone-out-of-range-attempt',
+            attempt: 2,
+          }),
+        ),
+      ).toMatchObject({ kind: 'conflict' });
+      expect(
+        coreBeginGenerationOperation(
+          storage,
+          milestoneInput({
+            manifestHash,
+            requestId: 'milestone-wrong-count',
+            milestoneCount: ORDERED_MILESTONE_IDS.length + 1,
+          }),
+        ),
+      ).toMatchObject({ kind: 'conflict' });
+    });
+
+    it('replays semantic in-progress and completed attempts without another execute verdict', async () => {
+      const storage = new MemoryGuardStorage();
+      const manifestHash = await admitAndSealGeneration(storage);
+      const first = milestoneInput({
+        manifestHash,
+        requestId: 'physical-request-1',
+        bodyHash: 'physical-body-1',
+        semanticDigest: semanticDigest(9_001),
+        now: NOW + 3,
+      });
+
+      expect(coreBeginGenerationOperation(storage, first)).toEqual({ kind: 'execute' });
+      expect(
+        coreBeginGenerationOperation(
+          storage,
+          milestoneInput({
+            manifestHash,
+            requestId: 'physical-request-2',
+            bodyHash: 'physical-body-2',
+            semanticDigest: first.semanticDigest,
+            now: first.now + 1,
+          }),
+        ),
+      ).toEqual({ kind: 'in_progress' });
+      expect(
+        coreBeginGenerationOperation(
+          storage,
+          milestoneInput({
+            manifestHash,
+            requestId: 'physical-request-digest-conflict',
+            bodyHash: 'physical-body-digest-conflict',
+            semanticDigest: semanticDigest(9_002),
+            now: first.now + 1,
+          }),
+        ),
+      ).toMatchObject({ kind: 'conflict' });
+      expect(
+        coreBeginGenerationOperation(storage, {
+          ...first,
+          bodyHash: 'changed-physical-body',
+          now: first.now + 1,
+        }),
+      ).toMatchObject({ kind: 'conflict' });
+
+      completeGenerationOperation(storage, first);
+
+      expect(
+        coreBeginGenerationOperation(
+          storage,
+          milestoneInput({
+            manifestHash,
+            requestId: 'physical-request-3',
+            bodyHash: 'physical-body-3',
+            semanticDigest: first.semanticDigest,
+            now: first.now + 2,
+          }),
+        ),
+      ).toEqual({ kind: 'completed', response: CACHED_RESPONSE });
+      expect(storage.getWindowCount(`generation:byok:${WINDOW}`)).toBe(1);
+    });
+
+    it('recovers a stale operation slot without allowing a late completion to release its successor', async () => {
+      const storage = new MemoryGuardStorage();
+      const manifestHash = await admitAndSealGeneration(storage);
+      const holder = milestoneInput({
+        manifestHash,
+        milestoneId: 'study-1',
+        milestoneOrdinal: 1,
+        requestId: 'stale-holder',
+        now: NOW + 3,
+      });
+      const successor = milestoneInput({
+        manifestHash,
+        milestoneId: 'study-2',
+        milestoneOrdinal: 2,
+        requestId: 'stale-successor',
+        now: holder.now + SLOT_STALENESS_MS + 1,
+      });
+
+      expect(coreBeginGenerationOperation(storage, holder)).toEqual({ kind: 'execute' });
+      expect(
+        coreBeginGenerationOperation(storage, {
+          ...successor,
+          now: holder.now + SLOT_STALENESS_MS - 1,
+        }),
+      ).toEqual({ kind: 'slot_busy' });
+      expect(coreBeginGenerationOperation(storage, successor)).toEqual({ kind: 'execute' });
+
+      coreCompleteGenerationOperation(storage, {
+        now: successor.now + 1,
+        adminBypass: holder.adminBypass,
+        requestId: holder.requestId,
+        semanticDigest: holder.semanticDigest,
+        operation: holder.operation,
+        response: CACHED_RESPONSE,
+      });
+
+      expect(
+        coreBeginGenerationOperation(
+          storage,
+          milestoneInput({
+            manifestHash,
+            milestoneId: 'study-3',
+            milestoneOrdinal: 3,
+            requestId: 'blocked-by-successor',
+            now: successor.now + 2,
+          }),
+        ),
+      ).toEqual({ kind: 'slot_busy' });
+    });
+
+    it('does not refresh generation activity while the same physical request is still in progress', async () => {
+      const storage = new MemoryGuardStorage();
+      const manifestHash = await admitAndSealGeneration(storage);
+      const holder = milestoneInput({
+        manifestHash,
+        requestId: 'physical-stale-activity-holder',
+        now: NOW + 3,
+      });
+
+      expect(coreBeginGenerationOperation(storage, holder)).toEqual({ kind: 'execute' });
+      const admittedActivity = storage.getGenerationOperation(GENERATION_ID)?.lastActivityAt;
+
+      expect(
+        coreBeginGenerationOperation(storage, {
+          ...holder,
+          now: holder.now + SLOT_STALENESS_MS - 1,
+        }),
+      ).toEqual({ kind: 'in_progress' });
+      expect(storage.getGenerationOperation(GENERATION_ID)?.lastActivityAt).toBe(admittedActivity);
+    });
+
+    it('recovers the same physical in-progress request only after its slot becomes stale', async () => {
+      const storage = new MemoryGuardStorage();
+      const manifestHash = await admitAndSealGeneration(storage);
+      const holder = milestoneInput({
+        manifestHash,
+        requestId: 'physical-stale-recovery-holder',
+        now: NOW + 3,
+      });
+
+      expect(coreBeginGenerationOperation(storage, holder)).toEqual({ kind: 'execute' });
+      expect(
+        coreBeginGenerationOperation(storage, {
+          ...holder,
+          now: holder.now + SLOT_STALENESS_MS - 1,
+        }),
+      ).toEqual({ kind: 'in_progress' });
+      expect(
+        coreBeginGenerationOperation(storage, {
+          ...holder,
+          now: holder.now + SLOT_STALENESS_MS + 1,
+        }),
+      ).toEqual({ kind: 'execute' });
+    });
+
+    it('does not refresh generation activity for a different physical request polling the same attempt', async () => {
+      const storage = new MemoryGuardStorage();
+      const manifestHash = await admitAndSealGeneration(storage);
+      const holder = milestoneInput({
+        manifestHash,
+        requestId: 'semantic-stale-activity-holder',
+        semanticDigest: semanticDigest(8_101),
+        now: NOW + 3,
+      });
+
+      expect(coreBeginGenerationOperation(storage, holder)).toEqual({ kind: 'execute' });
+      const admittedActivity = storage.getGenerationOperation(GENERATION_ID)?.lastActivityAt;
+      const pollingRequest = milestoneInput({
+        manifestHash,
+        requestId: 'semantic-stale-activity-poll',
+        semanticDigest: holder.semanticDigest,
+        now: holder.now + SLOT_STALENESS_MS - 1,
+      });
+
+      expect(coreBeginGenerationOperation(storage, pollingRequest)).toEqual({ kind: 'in_progress' });
+      expect(storage.getGenerationOperation(GENERATION_ID)?.lastActivityAt).toBe(admittedActivity);
+    });
+
+    it('recovers a semantic in-progress attempt on a new physical request only after its slot becomes stale', async () => {
+      const storage = new MemoryGuardStorage();
+      const manifestHash = await admitAndSealGeneration(storage);
+      const holder = milestoneInput({
+        manifestHash,
+        requestId: 'semantic-stale-recovery-holder',
+        semanticDigest: semanticDigest(8_102),
+        now: NOW + 3,
+      });
+
+      expect(coreBeginGenerationOperation(storage, holder)).toEqual({ kind: 'execute' });
+      expect(
+        coreBeginGenerationOperation(
+          storage,
+          milestoneInput({
+            manifestHash,
+            requestId: 'semantic-stale-recovery-early-poll',
+            semanticDigest: holder.semanticDigest,
+            now: holder.now + SLOT_STALENESS_MS - 1,
+          }),
+        ),
+      ).toEqual({ kind: 'in_progress' });
+      expect(
+        coreBeginGenerationOperation(
+          storage,
+          milestoneInput({
+            manifestHash,
+            requestId: 'semantic-stale-recovery-successor',
+            semanticDigest: holder.semanticDigest,
+            now: holder.now + SLOT_STALENESS_MS + 1,
+          }),
+        ),
+      ).toEqual({ kind: 'execute' });
+      expect(storage.getSlot()?.occupant).toBe('semantic-stale-recovery-successor');
+    });
+
+    it.each([
+      { boundary: 'quota admission', mutation: 'incrementWindowCount' },
+      { boundary: 'generation admission', mutation: 'setGenerationOperation' },
+      { boundary: 'slot acquisition', mutation: 'setSlotOccupant' },
+      { boundary: 'physical replay claim', mutation: 'setIdempotencyEntry' },
+    ] as const)(
+      'rolls back a planning begin fault after $boundary and retries from a pristine admission',
+      ({ mutation }) => {
+        const storage = new FaultInjectingStorage();
+        const planning = planningInput({ requestId: `atomic-planning-${mutation}` });
+        storage.armFaultAfter(mutation);
+
+        expect(() => coreBeginGenerationOperation(storage, planning)).toThrow(
+          `injected storage fault after ${mutation}`,
+        );
+        expect(storage.getWindowCount(`generation:byok:${WINDOW}`)).toBe(0);
+        expect(storage.getGenerationOperation(GENERATION_ID)).toBeUndefined();
+        expect(storage.getGenerationMilestones(GENERATION_ID)).toEqual([]);
+        expect(storage.getSlot()).toBeUndefined();
+        expect(storage.getIdempotencyEntry(planning.requestId)).toBeUndefined();
+
+        expect(coreBeginGenerationOperation(storage, planning)).toEqual({ kind: 'execute' });
+        expect(storage.getWindowCount(`generation:byok:${WINDOW}`)).toBe(1);
+        expect(storage.getGenerationOperation(GENERATION_ID)?.planningCallCount).toBe(1);
+        expect(storage.getSlot()?.occupant).toBe(planning.requestId);
+        expect(storage.getIdempotencyEntry(planning.requestId)?.inProgress).toBe(true);
+      },
+    );
+
+    it.each([
+      { boundary: 'attempt claim', mutation: 'setMilestoneAttempt' },
+      { boundary: 'operation activity', mutation: 'setGenerationOperation' },
+      { boundary: 'slot acquisition', mutation: 'setSlotOccupant' },
+      { boundary: 'physical replay claim', mutation: 'setIdempotencyEntry' },
+    ] as const)(
+      'rolls back a milestone begin fault after $boundary and retries without a partial attempt',
+      async ({ mutation }) => {
+        const storage = new FaultInjectingStorage();
+        const manifestHash = await admitAndSealGeneration(storage);
+        const operationBeforeBegin = storage.getGenerationOperation(GENERATION_ID);
+        const milestone = milestoneInput({
+          manifestHash,
+          requestId: `atomic-milestone-${mutation}`,
+          now: NOW + 3,
+        });
+        const attemptKey = {
+          generationId: GENERATION_ID,
+          milestoneId: milestone.operation.milestoneId,
+          milestoneOrdinal: milestone.operation.milestoneOrdinal,
+          attempt: milestone.operation.attempt,
+        };
+        storage.armFaultAfter(mutation);
+
+        expect(() => coreBeginGenerationOperation(storage, milestone)).toThrow(
+          `injected storage fault after ${mutation}`,
+        );
+        expect(storage.getWindowCount(`generation:byok:${WINDOW}`)).toBe(1);
+        expect(storage.getGenerationOperation(GENERATION_ID)).toEqual(operationBeforeBegin);
+        expect(storage.getMilestoneAttempt(attemptKey)).toBeUndefined();
+        expect(storage.getSlot()).toBeUndefined();
+        expect(storage.getIdempotencyEntry(milestone.requestId)).toBeUndefined();
+
+        expect(coreBeginGenerationOperation(storage, milestone)).toEqual({ kind: 'execute' });
+        expect(storage.getMilestoneAttempt(attemptKey)).toMatchObject({
+          state: 'in_progress',
+          requestId: milestone.requestId,
+        });
+        expect(storage.getSlot()?.occupant).toBe(milestone.requestId);
+        expect(storage.getIdempotencyEntry(milestone.requestId)?.inProgress).toBe(true);
+      },
+    );
+
+    it.each([
+      { boundary: 'ordered membership', mutation: 'setGenerationMilestones' },
+      { boundary: 'sealed operation identity', mutation: 'setGenerationOperation' },
+      { boundary: 'physical seal replay', mutation: 'setIdempotencyEntry' },
+    ] as const)(
+      'rolls back a seal fault after $boundary and retries against the original unsealed generation',
+      async ({ mutation }) => {
+        const storage = new FaultInjectingStorage();
+        const planning = planningInput({ requestId: `atomic-seal-planning-${mutation}` });
+        expect(coreBeginGenerationOperation(storage, planning)).toEqual({ kind: 'execute' });
+        completeGenerationOperation(storage, planning);
+        const operationBeforeSeal = storage.getGenerationOperation(GENERATION_ID);
+        const seal = {
+          now: NOW + 2,
+          generationId: GENERATION_ID,
+          requestId: `atomic-seal-${mutation}`,
+          bodyHash: `atomic-seal-body-${mutation}`,
+          manifestHash: MANIFEST_HASH,
+          milestoneIds: [...ORDERED_MILESTONE_IDS],
+          milestoneCount: ORDERED_MILESTONE_IDS.length,
+          maxAttempts: 2,
+        };
+        storage.armFaultAfter(mutation);
+
+        await expect(coreSealGenerationManifest(storage, seal)).rejects.toThrow(
+          `injected storage fault after ${mutation}`,
+        );
+        expect(storage.getWindowCount(`generation:byok:${WINDOW}`)).toBe(1);
+        expect(storage.getGenerationOperation(GENERATION_ID)).toEqual(operationBeforeSeal);
+        expect(storage.getGenerationMilestones(GENERATION_ID)).toEqual([]);
+        expect(storage.getSlot()).toBeUndefined();
+        expect(storage.getIdempotencyEntry(seal.requestId)).toBeUndefined();
+
+        await expect(coreSealGenerationManifest(storage, seal)).resolves.toEqual({ kind: 'sealed' });
+        expect(storage.getGenerationMilestones(GENERATION_ID)).toHaveLength(
+          ORDERED_MILESTONE_IDS.length,
+        );
+        expect(storage.getGenerationOperation(GENERATION_ID)).toMatchObject({
+          manifestHash: MANIFEST_HASH,
+          milestoneCount: ORDERED_MILESTONE_IDS.length,
+          maxAttempts: 2,
+        });
+      },
+    );
+
+    it.each([
+      { boundary: 'operation activity', mutation: 'setGenerationOperation' },
+      { boundary: 'physical replay finalization', mutation: 'setIdempotencyEntry' },
+      { boundary: 'slot release', mutation: 'setSlotOccupant' },
+    ] as const)(
+      'rolls back a planning completion fault after $boundary and lets the same completion retry finish atomically',
+      ({ mutation }) => {
+        const storage = new FaultInjectingStorage();
+        const planning = planningInput({
+          requestId: `atomic-planning-completion-${mutation}`,
+        });
+        expect(coreBeginGenerationOperation(storage, planning)).toEqual({ kind: 'execute' });
+
+        const operationBeforeCompletion = storage.getGenerationOperation(GENERATION_ID);
+        const replayBeforeCompletion = storage.getIdempotencyEntry(planning.requestId);
+        const slotBeforeCompletion = storage.getSlot();
+        storage.armFaultAfter(mutation);
+
+        expect(() => completeGenerationOperation(storage, planning)).toThrow(
+          `injected storage fault after ${mutation}`,
+        );
+        expect(storage.getWindowCount(`generation:byok:${WINDOW}`)).toBe(1);
+        expect(storage.getGenerationOperation(GENERATION_ID)).toEqual(operationBeforeCompletion);
+        expect(storage.getIdempotencyEntry(planning.requestId)).toEqual(replayBeforeCompletion);
+        expect(storage.getSlot()).toEqual(slotBeforeCompletion);
+
+        completeGenerationOperation(storage, planning);
+        expect(storage.getGenerationOperation(GENERATION_ID)?.planningCallCount).toBe(1);
+        expect(storage.getIdempotencyEntry(planning.requestId)).toMatchObject({
+          inProgress: false,
+          response: CACHED_RESPONSE,
+        });
+        expect(storage.getSlot()).toBeUndefined();
+        expect(
+          coreBeginGenerationOperation(storage, {
+            ...planning,
+            now: planning.now + 2,
+          }),
+        ).toEqual({ kind: 'completed', response: CACHED_RESPONSE });
+      },
+    );
+
+    it.each([
+      { boundary: 'attempt outcome', mutation: 'setMilestoneAttempt' },
+      { boundary: 'operation activity', mutation: 'setGenerationOperation' },
+      { boundary: 'physical replay finalization', mutation: 'setIdempotencyEntry' },
+      { boundary: 'slot release', mutation: 'setSlotOccupant' },
+    ] as const)(
+      'rolls back a milestone completion fault after $boundary and lets the same completion retry finish atomically',
+      async ({ mutation }) => {
+        const storage = new FaultInjectingStorage();
+        const manifestHash = await admitAndSealGeneration(storage);
+        const milestone = milestoneInput({
+          manifestHash,
+          requestId: `atomic-completion-${mutation}`,
+          semanticDigest: semanticDigest(8_200),
+          now: NOW + 3,
+        });
+        expect(coreBeginGenerationOperation(storage, milestone)).toEqual({ kind: 'execute' });
+
+        const attemptKey = {
+          generationId: GENERATION_ID,
+          milestoneId: milestone.operation.milestoneId,
+          milestoneOrdinal: milestone.operation.milestoneOrdinal,
+          attempt: milestone.operation.attempt,
+        };
+        const operationBeforeCompletion = storage.getGenerationOperation(GENERATION_ID);
+        const attemptBeforeCompletion = storage.getMilestoneAttempt(attemptKey);
+        const replayBeforeCompletion = storage.getIdempotencyEntry(milestone.requestId);
+        const slotBeforeCompletion = storage.getSlot();
+        storage.armFaultAfter(mutation);
+
+        expect(() => completeGenerationOperation(storage, milestone)).toThrow(
+          `injected storage fault after ${mutation}`,
+        );
+        expect(storage.getWindowCount(`generation:byok:${WINDOW}`)).toBe(1);
+        expect(storage.getGenerationOperation(GENERATION_ID)).toEqual(operationBeforeCompletion);
+        expect(storage.getMilestoneAttempt(attemptKey)).toEqual(attemptBeforeCompletion);
+        expect(storage.getIdempotencyEntry(milestone.requestId)).toEqual(replayBeforeCompletion);
+        expect(storage.getSlot()).toEqual(slotBeforeCompletion);
+
+        completeGenerationOperation(storage, milestone);
+        expect(storage.getMilestoneAttempt(attemptKey)).toMatchObject({
+          state: 'completed',
+          response: CACHED_RESPONSE,
+        });
+        expect(storage.getIdempotencyEntry(milestone.requestId)).toMatchObject({
+          inProgress: false,
+          response: CACHED_RESPONSE,
+        });
+        expect(storage.getSlot()).toBeUndefined();
+
+        const replay = milestoneInput({
+          manifestHash,
+          requestId: `atomic-completion-replay-${mutation}`,
+          semanticDigest: milestone.semanticDigest,
+          now: milestone.now + 2,
+        });
+        expect(coreBeginGenerationOperation(storage, replay)).toEqual({
+          kind: 'completed',
+          response: CACHED_RESPONSE,
+        });
+      },
+    );
+
+    it('expires inactive operation metadata so a remote coordinator can execute again', async () => {
+      const storage = new MemoryGuardStorage();
+      const manifestHash = await admitAndSealGeneration(storage);
+      const original = milestoneInput({
+        manifestHash,
+        requestId: 'original-remote-call',
+        semanticDigest: semanticDigest(7_777),
+        now: NOW + 3,
+      });
+      expect(coreBeginGenerationOperation(storage, original)).toEqual({ kind: 'execute' });
+      completeGenerationOperation(storage, original);
+
+      const afterExpiry = NOW + OPERATION_EXPIRY_MS + 10;
+      const restartedPlanning = planningInput({
+        generationId: GENERATION_ID,
+        requestId: 'planning-after-expiry',
+        semanticDigest: semanticDigest(100),
+        now: afterExpiry,
+      });
+      expect(coreBeginGenerationOperation(storage, restartedPlanning)).toEqual({ kind: 'execute' });
+      completeGenerationOperation(storage, restartedPlanning);
+
+      await expect(
+        coreSealGenerationManifest(storage, {
+          now: afterExpiry + 2,
+          generationId: GENERATION_ID,
+          requestId: 'seal-after-expiry',
+          bodyHash: 'seal-body-after-expiry',
+          manifestHash,
+          milestoneIds: [...ORDERED_MILESTONE_IDS],
+          milestoneCount: ORDERED_MILESTONE_IDS.length,
+          maxAttempts: 2,
+        }),
+      ).resolves.toEqual({ kind: 'sealed' });
+
+      const remoteRetry = milestoneInput({
+        manifestHash,
+        requestId: 'remote-call-after-expiry',
+        semanticDigest: original.semanticDigest,
+        now: afterExpiry + 3,
+      });
+      expect(coreBeginGenerationOperation(storage, remoteRetry)).toEqual({ kind: 'execute' });
+
+      const newWindow = Math.floor(afterExpiry / 3_600_000);
+      expect(storage.getWindowCount(`generation:byok:${newWindow}`)).toBe(1);
+    });
+
+    it('distinguishes the concrete DJB2 collision for every newly stored physical request', async () => {
+      const storage = new MemoryGuardStorage();
+      const firstBody = '{"prompt":"aA","padding":"$ao:jm"}';
+      const collidingBody = '{"prompt":"b ","padding":"$ao:jm"}';
+      const legacyDigest = '1911954829';
+      const firstDigest = await versionedSha256(firstBody);
+      const collidingDigest = await versionedSha256(collidingBody);
+
+      expect(legacyDjb2Hash(firstBody)).toBe(legacyDigest);
+      expect(legacyDjb2Hash(collidingBody)).toBe(legacyDigest);
+      expect(firstDigest).toMatch(/^sha256:[0-9a-f]{64}$/);
+      expect(collidingDigest).toMatch(/^sha256:[0-9a-f]{64}$/);
+      expect(firstDigest).not.toBe(collidingDigest);
+
+      expect(
+        coreBeginRequest(storage, {
+          authType: 'byok',
+          now: NOW,
+          adminBypass: false,
+          requestId: 'new-versioned-request',
+          bodyHash: firstDigest,
+          legacyBodyHash: legacyDigest,
+        }),
+      ).toEqual({ kind: 'ok' });
+      expect(storage.getIdempotencyEntry('new-versioned-request')?.hash).toBe(firstDigest);
+      expect(storage.getIdempotencyEntry('new-versioned-request')?.hash).not.toBe(legacyDigest);
+      coreCompleteRequest(storage, {
+        adminBypass: false,
+        requestId: 'new-versioned-request',
+        response: CACHED_RESPONSE,
+      });
+
+      expect(
+        coreBeginRequest(storage, {
+          authType: 'byok',
+          now: NOW + 1,
+          adminBypass: false,
+          requestId: 'new-versioned-request',
+          bodyHash: collidingDigest,
+          legacyBodyHash: legacyDigest,
+        }),
+      ).toEqual({ kind: 'replay-conflict' });
+    });
+
+    it('uses an explicit legacy compatibility digest only for a retained row within its TTL', async () => {
+      const storage = new MemoryGuardStorage();
+      const legacyDigest = '1911954829';
+      const firstDigest = await versionedSha256('{"prompt":"aA","padding":"$ao:jm"}');
+      const collidingDigest = await versionedSha256('{"prompt":"b ","padding":"$ao:jm"}');
+
+      storage.setIdempotencyEntry('retained-legacy-request', {
+        hash: legacyDigest,
+        expiresAt: NOW + PHYSICAL_REPLAY_TTL_MS,
+        inProgress: false,
+        response: CACHED_RESPONSE,
+      });
+
+      expect(
+        coreBeginRequest(storage, {
+          authType: 'byok',
+          now: NOW + 1,
+          adminBypass: false,
+          requestId: 'retained-legacy-request',
+          bodyHash: firstDigest,
+        }),
+      ).toEqual({ kind: 'replay-conflict' });
+      expect(
+        coreBeginRequest(storage, {
+          authType: 'byok',
+          now: NOW + 2,
+          adminBypass: false,
+          requestId: 'retained-legacy-request',
+          bodyHash: firstDigest,
+          legacyBodyHash: legacyDigest,
+        }),
+      ).toEqual({ kind: 'replay-cached', response: CACHED_RESPONSE });
+
+      const afterLegacyExpiry = NOW + PHYSICAL_REPLAY_TTL_MS + 1;
+      expect(
+        coreBeginRequest(storage, {
+          authType: 'byok',
+          now: afterLegacyExpiry,
+          adminBypass: false,
+          requestId: 'retained-legacy-request',
+          bodyHash: collidingDigest,
+          legacyBodyHash: legacyDigest,
+        }),
+      ).toEqual({ kind: 'ok' });
+      expect(storage.getIdempotencyEntry('retained-legacy-request')?.hash).toBe(collidingDigest);
+      expect(storage.getIdempotencyEntry('retained-legacy-request')?.hash).not.toBe(legacyDigest);
+    });
+
+    it('keeps operation-absent legacy requests on per-physical-request accounting', () => {
+      const storage = new MemoryGuardStorage();
+
+      expect(
+        coreBeginRequest(storage, {
+          authType: 'byok',
+          now: NOW,
+          adminBypass: false,
+          requestId: 'legacy-request-1',
+          bodyHash: 'legacy-body-1',
+        }),
+      ).toEqual({ kind: 'ok' });
+      coreCompleteRequest(storage, {
+        adminBypass: false,
+        requestId: 'legacy-request-1',
+        response: CACHED_RESPONSE,
+      });
+
+      expect(
+        coreBeginRequest(storage, {
+          authType: 'byok',
+          now: NOW + 2,
+          adminBypass: false,
+          requestId: 'legacy-request-2',
+          bodyHash: 'legacy-body-2',
+        }),
+      ).toEqual({ kind: 'ok' });
+      coreCompleteRequest(storage, {
+        adminBypass: false,
+        requestId: 'legacy-request-2',
+        response: CACHED_RESPONSE,
+      });
+
+      expect(storage.getWindowCount(`generation:byok:${WINDOW}`)).toBe(2);
+      expect(
+        coreBeginRequest(storage, {
+          authType: 'byok',
+          now: NOW + 3,
+          adminBypass: false,
+          requestId: 'legacy-request-1',
+          bodyHash: 'legacy-body-1',
+        }),
+      ).toEqual({ kind: 'replay-cached', response: CACHED_RESPONSE });
     });
   });
 });

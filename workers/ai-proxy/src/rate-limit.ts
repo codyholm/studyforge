@@ -2,23 +2,35 @@ import type { AuthType, DurableObjectNamespace, ProxyCompletionResponse } from '
 import {
   MemoryGuardStorage,
   RATE_LIMITS_PER_HOUR,
+  coreBeginGenerationOperation,
   coreBeginRequest,
   coreCheckAndRecordSourceVerification,
   coreCheckRateLimit,
+  coreCompleteGenerationOperation,
   coreCompleteRequest,
   coreRecordUsage,
+  coreSealGenerationManifest,
   limitForAuthType,
   sourceVerificationLimitForAuthType,
+  type BeginGenerationOperationInput,
+  type BeginGenerationOperationResult,
   type BeginRequestResult,
+  type CompleteGenerationOperationInput,
   type CompleteRequestOutcome,
   type GuardRateVerdict,
+  type SealGenerationManifestInput,
+  type SealGenerationManifestResult,
 } from './device-guard-do.js';
 
 // DEVICE_GUARD (a per-device Durable Object) replaces the KV-backed
 // counters and per-isolate concurrency/idempotency Maps this module used to
 // own. Re-exported for callers that imported the thresholds from here.
 export { RATE_LIMITS_PER_HOUR, limitForAuthType, sourceVerificationLimitForAuthType };
-export type { BeginRequestResult } from './device-guard-do.js';
+export type {
+  BeginGenerationOperationResult,
+  BeginRequestResult,
+  SealGenerationManifestResult,
+} from './device-guard-do.js';
 
 // ---------------------------------------------------------------------------
 // In-memory fallback for local dev without a DEVICE_GUARD binding. One
@@ -107,6 +119,7 @@ export interface BeginCompletionRequestParams {
   adminBypass: boolean;
   requestId?: string;
   bodyHash?: string;
+  legacyBodyHash?: string;
   now?: number;
 }
 
@@ -146,4 +159,62 @@ export async function completeRequest(
   }
   warnDeviceGuardFallback();
   coreCompleteRequest(memoryStorageFor(deviceId), params);
+}
+
+// ---------------------------------------------------------------------------
+// Operation-aware generation RPCs. These are thin routing adapters:
+// every transition remains owned by device-guard-do.ts's core functions, and
+// the local fallback uses the same per-device storage as the legacy facade.
+// ---------------------------------------------------------------------------
+
+export type BeginGenerationOperationParams = Omit<BeginGenerationOperationInput, 'now'> & {
+  now?: number;
+};
+
+export async function beginGenerationOperation(
+  deviceId: string,
+  params: BeginGenerationOperationParams,
+  deviceGuard: DurableObjectNamespace | undefined,
+): Promise<BeginGenerationOperationResult> {
+  const input: BeginGenerationOperationInput = { ...params, now: params.now ?? Date.now() };
+  if (deviceGuard) {
+    return deviceGuard.get(deviceGuard.idFromName(deviceId)).beginGenerationOperation(input);
+  }
+  warnDeviceGuardFallback();
+  return coreBeginGenerationOperation(memoryStorageFor(deviceId), input);
+}
+
+export type CompleteGenerationOperationParams = Omit<CompleteGenerationOperationInput, 'now'> & {
+  now?: number;
+};
+
+export async function completeGenerationOperation(
+  deviceId: string,
+  params: CompleteGenerationOperationParams,
+  deviceGuard: DurableObjectNamespace | undefined,
+): Promise<void> {
+  const input: CompleteGenerationOperationInput = { ...params, now: params.now ?? Date.now() };
+  if (deviceGuard) {
+    await deviceGuard.get(deviceGuard.idFromName(deviceId)).completeGenerationOperation(input);
+    return;
+  }
+  warnDeviceGuardFallback();
+  coreCompleteGenerationOperation(memoryStorageFor(deviceId), input);
+}
+
+export type SealGenerationManifestParams = Omit<SealGenerationManifestInput, 'now'> & {
+  now?: number;
+};
+
+export async function sealGenerationManifest(
+  deviceId: string,
+  params: SealGenerationManifestParams,
+  deviceGuard: DurableObjectNamespace | undefined,
+): Promise<SealGenerationManifestResult> {
+  const input: SealGenerationManifestInput = { ...params, now: params.now ?? Date.now() };
+  if (deviceGuard) {
+    return deviceGuard.get(deviceGuard.idFromName(deviceId)).sealGenerationManifest(input);
+  }
+  warnDeviceGuardFallback();
+  return coreSealGenerationManifest(memoryStorageFor(deviceId), input);
 }

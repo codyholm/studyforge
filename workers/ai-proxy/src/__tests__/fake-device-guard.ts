@@ -1,28 +1,49 @@
 import type { DurableObjectId, DurableObjectNamespace, DurableObjectStub } from '../types.js';
 import {
   MemoryGuardStorage,
+  coreBeginGenerationOperation,
   coreBeginRequest,
   coreCheckAndRecordSourceVerification,
   coreCheckRateLimit,
+  coreCompleteGenerationOperation,
   coreCompleteRequest,
   coreRecordUsage,
+  coreSealGenerationManifest,
+  type BeginGenerationOperationInput,
+  type BeginGenerationOperationResult,
   type BeginRequestInput,
   type BeginRequestResult,
+  type CompleteGenerationOperationInput,
   type CompleteRequestInput,
+  type GenerationGuardStorage,
   type GuardRateInput,
   type GuardRateVerdict,
-  type GuardStorage,
+  type SealGenerationManifestInput,
+  type SealGenerationManifestResult,
 } from '../device-guard-do.js';
 
 export { MemoryGuardStorage };
 
-function stubFor(storage: GuardStorage): DurableObjectStub {
+function stubFor(storage: GenerationGuardStorage): DurableObjectStub {
   return {
     async beginRequest(input: BeginRequestInput): Promise<BeginRequestResult> {
       return coreBeginRequest(storage, input);
     },
+    async beginGenerationOperation(
+      input: BeginGenerationOperationInput,
+    ): Promise<BeginGenerationOperationResult> {
+      return coreBeginGenerationOperation(storage, input);
+    },
+    async sealGenerationManifest(
+      input: SealGenerationManifestInput,
+    ): Promise<SealGenerationManifestResult> {
+      return coreSealGenerationManifest(storage, input);
+    },
     async completeRequest(input: CompleteRequestInput): Promise<void> {
       coreCompleteRequest(storage, input);
+    },
+    async completeGenerationOperation(input: CompleteGenerationOperationInput): Promise<void> {
+      coreCompleteGenerationOperation(storage, input);
     },
     async checkRateLimit(input: GuardRateInput): Promise<GuardRateVerdict> {
       return coreCheckRateLimit(storage, input);
@@ -44,7 +65,7 @@ function stubFor(storage: GuardStorage): DurableObjectStub {
  * exercised end to end exactly as the real DO would run them.
  */
 export function createFakeDeviceGuard(): DurableObjectNamespace {
-  const devices = new Map<string, GuardStorage>();
+  const devices = new Map<string, GenerationGuardStorage>();
 
   return {
     idFromName(name: string): DurableObjectId {
