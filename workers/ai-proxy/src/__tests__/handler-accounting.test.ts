@@ -43,6 +43,7 @@ const generationAccounting = vi.hoisted(() => ({
   complete: vi.fn(),
   seal: vi.fn(),
 }));
+const EXECUTION_EPOCH = 1_700_000_000_123;
 
 // Mock transports and rate limiting
 vi.mock('../transports/vercel-ai.js', () => ({
@@ -370,7 +371,10 @@ describe('handleProxyRequest', () => {
     // default every test so real-gate overrides never leak across tests.
     vi.mocked(rateLimit.beginRequest).mockResolvedValue({ kind: 'ok' });
     vi.mocked(rateLimit.completeRequest).mockResolvedValue(undefined);
-    generationAccounting.begin.mockReset().mockResolvedValue({ kind: 'execute' });
+    generationAccounting.begin.mockReset().mockResolvedValue({
+      kind: 'execute',
+      executionEpoch: EXECUTION_EPOCH,
+    });
     generationAccounting.complete.mockReset().mockResolvedValue(undefined);
     generationAccounting.seal.mockReset().mockResolvedValue({ kind: 'sealed' });
     vi.mocked(dnsResolve.resolveHostIps).mockResolvedValue([]);
@@ -710,7 +714,7 @@ describe('handleProxyRequest', () => {
       const concurrent = await handleProxyRequest(createRequest({ headers, body }), env);
       expect(concurrent.status).toBe(202);
       const concurrentBody = await concurrent.json() as Record<string, unknown>;
-      expect(concurrentBody.status).toBe('in_progress');
+      expect(concurrentBody).toEqual({ status: 'in_progress' });
 
       hang.release();
       const settled = await inFlight;
@@ -1022,6 +1026,7 @@ describe('handleProxyRequest', () => {
           requestId,
           semanticDigest: expect.stringMatching(/^[a-f0-9]{64}$/),
           operation: body.operation,
+          executionEpoch: EXECUTION_EPOCH,
           response: expect.objectContaining({
             content: 'mock response',
             usage: { inputTokens: 10, outputTokens: 20 },
@@ -1030,6 +1035,147 @@ describe('handleProxyRequest', () => {
         },
         undefined,
       );
+      expect(JSON.stringify(await res.clone().json())).not.toContain('executionEpoch');
+    });
+
+    it('returns milestone recovery metadata while the planning 202 body stays unchanged', async () => {
+      const milestoneRequestId = 'request:milestone-recovery-shape';
+      generationAccounting.begin.mockResolvedValueOnce({
+        kind: 'in_progress',
+        recoveryAfterSeconds: 417,
+      });
+      const milestone = await handleProxyRequest(createRequest({
+        headers: { 'X-Request-ID': milestoneRequestId },
+        body: {
+          providerId: 'anthropic',
+          modelId: 'claude-sonnet',
+          request: { messages: [{ role: 'user', content: 'Resume milestone' }] },
+          operation: {
+            phase: 'milestone',
+            generationId: 'generation.recovery-shape',
+            requestId: milestoneRequestId,
+            manifestHash: 'a'.repeat(64),
+            milestoneId: 'study-1',
+            milestoneOrdinal: 1,
+            milestoneCount: 5,
+            attempt: 0,
+            maxAttempts: 2,
+          },
+        },
+      }), defaultEnv);
+
+      expect(milestone.status).toBe(202);
+      await expect(milestone.json()).resolves.toEqual({
+        status: 'in_progress',
+        recoveryAfterSeconds: 417,
+      });
+      expect(generationAccounting.complete).not.toHaveBeenCalled();
+
+      const planningRequestId = 'request:planning-recovery-shape';
+      generationAccounting.begin.mockResolvedValueOnce({ kind: 'in_progress' });
+      const planning = await handleProxyRequest(createRequest({
+        headers: { 'X-Request-ID': planningRequestId },
+        body: {
+          providerId: 'anthropic',
+          modelId: 'claude-sonnet',
+          request: { messages: [{ role: 'user', content: 'Resume planning' }] },
+          operation: {
+            phase: 'planning',
+            generationId: 'generation.recovery-shape',
+            requestId: planningRequestId,
+            planningOrdinal: 0,
+            attempt: 0,
+            maxAttempts: 2,
+          },
+        },
+      }), defaultEnv);
+
+      expect(planning.status).toBe(202);
+      await expect(planning.json()).resolves.toEqual({ status: 'in_progress' });
+    });
+
+    it('hands the execute epoch to failed upstream finalization without exposing it', async () => {
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+      vi.spyOn(console, 'log').mockImplementation(() => {});
+      const requestId = 'request:failed-execution-epoch';
+      const operation = {
+        phase: 'milestone' as const,
+        generationId: 'generation.failed-execution-epoch',
+        requestId,
+        manifestHash: 'a'.repeat(64),
+        milestoneId: 'study-1',
+        milestoneOrdinal: 1,
+        milestoneCount: 5,
+        attempt: 0,
+        maxAttempts: 2,
+      };
+
+      const res = await handleProxyRequest(createRequest({
+        headers: { 'X-Request-ID': requestId },
+        body: {
+          providerId: 'anthropic',
+          modelId: 'throw-structured',
+          request: { messages: [{ role: 'user', content: 'Fail upstream' }] },
+          structured: true,
+          operation,
+        },
+      }), defaultEnv);
+      const responseBody = await res.json();
+
+      expect(res.status).toBe(500);
+      expect(generationAccounting.complete).toHaveBeenCalledTimes(1);
+      expect(generationAccounting.complete).toHaveBeenCalledWith(
+        'test-device',
+        expect.objectContaining({
+          requestId,
+          operation,
+          executionEpoch: EXECUTION_EPOCH,
+        }),
+        undefined,
+      );
+      expect(JSON.stringify(responseBody)).not.toContain('executionEpoch');
+    });
+
+    it('hands the execute epoch to route-failure finalization without exposing it', async () => {
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+      vi.spyOn(console, 'log').mockImplementation(() => {});
+      vi.mocked(providers.resolveProviderRoute).mockImplementationOnce(() => {
+        throw new Error('route failed before upstream');
+      });
+      const requestId = 'request:route-failure-execution-epoch';
+      const operation = {
+        phase: 'planning' as const,
+        generationId: 'generation.route-failure-execution-epoch',
+        requestId,
+        planningOrdinal: 0,
+        attempt: 0,
+        maxAttempts: 2,
+      };
+
+      const res = await handleProxyRequest(createRequest({
+        headers: { 'X-Request-ID': requestId },
+        body: {
+          providerId: 'anthropic',
+          modelId: 'claude-sonnet',
+          request: { messages: [{ role: 'user', content: 'Fail routing' }] },
+          operation,
+        },
+      }), defaultEnv);
+      const responseBody = await res.json();
+
+      expect(res.status).toBe(500);
+      expect(generationAccounting.complete).toHaveBeenCalledTimes(1);
+      expect(generationAccounting.complete).toHaveBeenCalledWith(
+        'test-device',
+        expect.objectContaining({
+          requestId,
+          operation,
+          outcome: 'not-attempted',
+          executionEpoch: EXECUTION_EPOCH,
+        }),
+        undefined,
+      );
+      expect(JSON.stringify(responseBody)).not.toContain('executionEpoch');
     });
 
     it('rejects a generation auth-tier switch before provider routing', async () => {

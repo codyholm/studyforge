@@ -143,9 +143,9 @@ export interface BeginGenerationOperationInput {
 }
 
 export type BeginGenerationOperationResult =
-  | { kind: 'execute' }
+  | { kind: 'execute'; executionEpoch: number }
   | { kind: 'completed'; response: ProxyCompletionResponse }
-  | { kind: 'in_progress' }
+  | { kind: 'in_progress'; recoveryAfterSeconds?: number }
   | { kind: 'conflict' }
   | { kind: 'quota_exceeded'; retryAfterSeconds?: number; reason?: string }
   | { kind: 'slot_busy' };
@@ -156,6 +156,7 @@ export interface CompleteGenerationOperationInput {
   requestId: string;
   semanticDigest: string;
   operation: GenerationOperation;
+  executionEpoch: number;
   response?: ProxyCompletionResponse;
   outcome?: CompleteRequestOutcome;
   authType?: AuthType;
@@ -625,14 +626,23 @@ function operationSlotIsBusy(
   return now - slot.acquiredAt < SLOT_STALENESS_MS;
 }
 
-function operationSlotIsFreshForRequest(
-  storage: GenerationGuardStorage,
-  requestId: string,
-  now: number,
-): boolean {
-  const slot = storage.getSlot();
-  return slot?.occupant === requestId
-    && now - slot.acquiredAt < SLOT_STALENESS_MS;
+function milestoneRecoveryAfterSeconds(ownerStartedAt: number, now: number): number {
+  return Math.max(1, Math.min(
+    SLOT_STALENESS_MS / 1_000,
+    Math.ceil((SLOT_STALENESS_MS - (now - ownerStartedAt)) / 1_000),
+  ));
+}
+
+function inProgressGenerationOperationResult(
+  input: BeginGenerationOperationInput,
+  ownerStartedAt: number,
+): BeginGenerationOperationResult {
+  return input.operation.phase === 'milestone'
+    ? {
+        kind: 'in_progress',
+        recoveryAfterSeconds: milestoneRecoveryAfterSeconds(ownerStartedAt, input.now),
+      }
+    : { kind: 'in_progress' };
 }
 
 function acquireOperationSlot(
@@ -668,16 +678,20 @@ function getPhysicalGenerationReplay(
     return { kind: 'conflict' };
   }
   if (existing.inProgress) {
-    if (operationSlotIsFreshForRequest(storage, input.requestId, input.now)) {
-      return { kind: 'in_progress' };
+    const ownerSlot = storage.getSlot();
+    if (!input.adminBypass
+      && ownerSlot?.occupant === input.requestId
+      && input.now - ownerSlot.acquiredAt < SLOT_STALENESS_MS) {
+      return inProgressGenerationOperationResult(input, ownerSlot.acquiredAt);
     }
 
     // Admin bypass does not acquire the concurrency slot. Its retained
     // physical claim still gets the same recovery TTL, derived from the
     // claim's original admission time rather than refreshed by polling.
+    const claimAdmission = existing.expiresAt - IDEMPOTENCY_TTL_MS;
     if (input.adminBypass
-      && input.now - (existing.expiresAt - IDEMPOTENCY_TTL_MS) < SLOT_STALENESS_MS) {
-      return { kind: 'in_progress' };
+      && input.now - claimAdmission < SLOT_STALENESS_MS) {
+      return inProgressGenerationOperationResult(input, claimAdmission);
     }
 
     // A stale claim falls through to the operation-specific transition,
@@ -740,16 +754,22 @@ function validAttemptBounds(attempt: number, maxAttempts: number): boolean {
     && attempt < maxAttempts;
 }
 
-function inProgressMilestoneAttemptIsFresh(
+function milestoneAttemptOwnerStartedAt(
   storage: GenerationGuardStorage,
   attempt: StoredMilestoneAttempt,
   now: number,
   adminBypass: boolean,
-): boolean {
+): number | undefined {
   if (adminBypass) {
-    return now - attempt.updatedAt < SLOT_STALENESS_MS;
+    return now - attempt.updatedAt < SLOT_STALENESS_MS
+      ? attempt.updatedAt
+      : undefined;
   }
-  return operationSlotIsFreshForRequest(storage, attempt.requestId, now);
+  const slot = storage.getSlot();
+  return slot?.occupant === attempt.requestId
+    && now - slot.acquiredAt < SLOT_STALENESS_MS
+    ? slot.acquiredAt
+    : undefined;
 }
 
 function beginPlanningGenerationOperation(
@@ -801,7 +821,7 @@ function beginPlanningGenerationOperation(
   });
   acquireOperationSlot(storage, input.requestId, input.now, input.adminBypass);
   storePendingPhysicalRequest(storage, input.requestId, input.bodyHash, input.now);
-  return { kind: 'execute' };
+  return { kind: 'execute', executionEpoch: input.now };
 }
 
 function beginMilestoneGenerationOperation(
@@ -859,14 +879,18 @@ function beginMilestoneGenerationOperation(
       return { kind: 'completed', response: existingAttempt.response };
     }
 
-    if (inProgressMilestoneAttemptIsFresh(
+    const ownerStartedAt = milestoneAttemptOwnerStartedAt(
       storage,
       existingAttempt,
       input.now,
       input.adminBypass,
-    )) {
+    );
+    if (ownerStartedAt !== undefined) {
       storeSemanticReplayPhysicalRequest(storage, input);
-      return { kind: 'in_progress' };
+      return {
+        kind: 'in_progress',
+        recoveryAfterSeconds: milestoneRecoveryAfterSeconds(ownerStartedAt, input.now),
+      };
     }
 
     if (operationSlotIsBusy(storage, input.requestId, input.now, input.adminBypass)) {
@@ -885,7 +909,7 @@ function beginMilestoneGenerationOperation(
     touchGenerationOperation(storage, stored, input.now);
     acquireOperationSlot(storage, input.requestId, input.now, input.adminBypass);
     storePendingPhysicalRequest(storage, input.requestId, input.bodyHash, input.now);
-    return { kind: 'execute' };
+    return { kind: 'execute', executionEpoch: input.now };
   }
 
   if (operationSlotIsBusy(storage, input.requestId, input.now, input.adminBypass)) {
@@ -903,7 +927,7 @@ function beginMilestoneGenerationOperation(
   touchGenerationOperation(storage, stored, input.now);
   acquireOperationSlot(storage, input.requestId, input.now, input.adminBypass);
   storePendingPhysicalRequest(storage, input.requestId, input.bodyHash, input.now);
-  return { kind: 'execute' };
+  return { kind: 'execute', executionEpoch: input.now };
 }
 
 function beginGenerationOperationTransition(
@@ -1097,9 +1121,13 @@ function completePlanningGenerationOperation(
 ): boolean {
   const stored = storage.getGenerationOperation(operation.generationId);
   const physicalEntry = storage.getIdempotencyEntry(input.requestId);
+  const physicalExecutionEpoch = physicalEntry === undefined
+    ? undefined
+    : physicalEntry.expiresAt - IDEMPOTENCY_TTL_MS;
   if (stored === undefined
     || !operationCourseMatches(stored, operation.courseId)
-    || physicalEntry?.inProgress !== true) {
+    || physicalEntry?.inProgress !== true
+    || physicalExecutionEpoch !== input.executionEpoch) {
     return false;
   }
 
@@ -1147,7 +1175,8 @@ function completeMilestoneGenerationOperation(
   if (storedAttempt === undefined
     || storedAttempt.requestId !== input.requestId
     || storedAttempt.semanticDigest !== input.semanticDigest
-    || storedAttempt.state !== 'in_progress') {
+    || storedAttempt.state !== 'in_progress'
+    || storedAttempt.updatedAt !== input.executionEpoch) {
     return false;
   }
 

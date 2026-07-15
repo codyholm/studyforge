@@ -348,7 +348,12 @@ function generationOperationGateResponse(gate: BeginGenerationOperationResult): 
     case 'completed':
       return json(200, gate.response);
     case 'in_progress':
-      return json(202, { status: 'in_progress' });
+      return json(202, gate.recoveryAfterSeconds === undefined
+        ? { status: 'in_progress' }
+        : {
+            status: 'in_progress',
+            recoveryAfterSeconds: gate.recoveryAfterSeconds,
+          });
     case 'conflict':
       return json(409, { error: 'Generation operation conflict' });
     case 'quota_exceeded':
@@ -980,19 +985,22 @@ export async function handleProxyRequest(
   const now = Date.now();
   const bodyHash = await versionedSha256(bodyText);
   const legacyBodyHash = legacyDjb2Hash(bodyText);
-  const operationAccounting = operation
+  const pendingOperationAccounting = operation
     ? {
         operation,
         semanticDigest: await sha256Hex(canonicalSemanticPayload(payload)),
       }
     : undefined;
+  let operationAccounting: (typeof pendingOperationAccounting & {
+    executionEpoch: number;
+  }) | undefined;
 
   // Authentication and closed payload validation have completed before this
   // point. Operation-aware requests use their logical generation gate;
   // operation-absent clients stay on the legacy per-request gate. Both gates
   // run before provider routing so cached/in-progress/conflict verdicts never
   // depend on provider credentials being available during a retry.
-  if (operationAccounting) {
+  if (pendingOperationAccounting) {
     let gate: BeginGenerationOperationResult;
     try {
       gate = await beginGenerationOperation(
@@ -1001,11 +1009,11 @@ export async function handleProxyRequest(
           authType,
           ip: context.clientIp,
           adminBypass: Boolean(context.adminBypass),
-          requestId: operationAccounting.operation.requestId,
+          requestId: pendingOperationAccounting.operation.requestId,
           bodyHash,
           legacyBodyHash,
-          semanticDigest: operationAccounting.semanticDigest,
-          operation: operationAccounting.operation,
+          semanticDigest: pendingOperationAccounting.semanticDigest,
+          operation: pendingOperationAccounting.operation,
           now,
         },
         env.DEVICE_GUARD,
@@ -1020,10 +1028,13 @@ export async function handleProxyRequest(
       return json(500, { error: 'Generation operation accounting failed' });
     }
 
-    const gateResponse = generationOperationGateResponse(gate);
-    if (gateResponse) {
-      return gateResponse;
+    if (gate.kind !== 'execute') {
+      return generationOperationGateResponse(gate) as Response;
     }
+    operationAccounting = {
+      ...pendingOperationAccounting,
+      executionEpoch: gate.executionEpoch,
+    };
   } else {
     let gate: BeginRequestResult;
     try {
@@ -1087,6 +1098,7 @@ export async function handleProxyRequest(
           requestId: operationAccounting.operation.requestId,
           semanticDigest: operationAccounting.semanticDigest,
           operation: operationAccounting.operation,
+          executionEpoch: operationAccounting.executionEpoch,
           outcome: 'not-attempted',
           authType,
           ip: context.clientIp,
@@ -1144,6 +1156,7 @@ export async function handleProxyRequest(
           requestId: operationAccounting.operation.requestId,
           semanticDigest: operationAccounting.semanticDigest,
           operation: operationAccounting.operation,
+          executionEpoch: operationAccounting.executionEpoch,
           response,
           now: Date.now(),
         },
