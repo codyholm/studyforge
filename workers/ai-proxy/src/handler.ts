@@ -13,6 +13,12 @@ import { isKnownProviderId, resolveProviderRoute, type ProviderRoute } from './p
 import { VercelAITransport } from './transports/vercel-ai.js';
 import { FetchTransport } from './transports/fetch.js';
 import { GenerationCourseSchemaSchema } from './course-schema.js';
+import {
+  isStageCompatibleWithStructuredOutput,
+  resolveStructuredOutputSchema,
+  StructuredOutputContractSchema,
+  type StructuredOutputContract,
+} from './structured-output-catalog.js';
 import { normalizeOperationContext } from './operation-context.js';
 import type { Transport, TransportRequest, TransportResult } from './transports/types.js';
 import type {
@@ -22,6 +28,7 @@ import type {
   ProxyEnv,
   SourceVerifyRequest,
 } from './types.js';
+import { isKnownStage } from './types.js';
 import { AI_BUDGETS } from './budgets.js';
 import { concatChunks, readBoundedStream } from './bounded-reader.js';
 import { scrapeReadableSourceUrl, verifySourceUrls } from './source-utils.js';
@@ -159,6 +166,92 @@ function normalizePayload(value: unknown): ProxyCompletionRequest | null {
   }
 
   return payload as ProxyCompletionRequest;
+}
+
+type StructuredOutputValidation =
+  | { ok: true; contract?: StructuredOutputContract }
+  | { ok: false; failureKind: string; error: string };
+
+function validateStructuredOutputPayload(
+  raw: unknown,
+  payload: ProxyCompletionRequest,
+): StructuredOutputValidation {
+  const candidate = raw as Record<string, unknown>;
+  const hasLegacyStructured = Object.prototype.hasOwnProperty.call(candidate, 'structured');
+  const hasStructuredOutput = Object.prototype.hasOwnProperty.call(candidate, 'structuredOutput');
+
+  if (hasLegacyStructured && typeof candidate.structured !== 'boolean') {
+    return {
+      ok: false,
+      failureKind: 'invalid-structured-output-contract',
+      error: 'Legacy structured must be boolean.',
+    };
+  }
+  if (hasLegacyStructured && hasStructuredOutput) {
+    return {
+      ok: false,
+      failureKind: 'invalid-structured-output-contract',
+      error: 'Legacy and versioned structured output cannot be combined.',
+    };
+  }
+
+  const requestCandidate = candidate.request as Record<string, unknown> | undefined;
+  const hasArbitrarySchema = ['schema', 'jsonSchema', 'responseSchema'].some(
+    (key) => Object.prototype.hasOwnProperty.call(candidate, key)
+      || Boolean(requestCandidate && Object.prototype.hasOwnProperty.call(requestCandidate, key)),
+  );
+  if (hasArbitrarySchema) {
+    return {
+      ok: false,
+      failureKind: 'invalid-structured-output-contract',
+      error: 'Client-authored schemas are not accepted.',
+    };
+  }
+
+  let contract: StructuredOutputContract | undefined;
+  if (hasStructuredOutput) {
+    const parsedContract = StructuredOutputContractSchema.safeParse(candidate.structuredOutput);
+    if (!parsedContract.success) {
+      return {
+        ok: false,
+        failureKind: 'invalid-structured-output-contract',
+        error: 'Unknown or malformed structured output contract.',
+      };
+    }
+    if (payload.stream) {
+      return {
+        ok: false,
+        failureKind: 'invalid-structured-output-contract',
+        error: 'Structured output cannot be streamed.',
+      };
+    }
+    if (payload.request.responseFormat !== undefined) {
+      return {
+        ok: false,
+        failureKind: 'invalid-structured-output-contract',
+        error: 'Structured output owns the response format.',
+      };
+    }
+    contract = parsedContract.data;
+  } else if (candidate.structured === true) {
+    contract = { kind: 'course', version: 1 };
+  }
+
+  if (contract) {
+    const stage = isKnownStage(payload.stage) ? payload.stage : undefined;
+    const isLegacyCourseWithoutStage = !hasStructuredOutput
+      && contract.kind === 'course'
+      && stage === undefined;
+    if (!isLegacyCourseWithoutStage && !isStageCompatibleWithStructuredOutput(stage, contract)) {
+      return {
+        ok: false,
+        failureKind: 'stage-contract-mismatch',
+        error: 'Structured output contract is not valid for this stage.',
+      };
+    }
+  }
+
+  return { ok: true, ...(contract ? { contract } : {}) };
 }
 
 function normalizeSourceVerifyPayload(value: unknown): SourceVerifyRequest | null {
@@ -964,6 +1057,18 @@ export async function handleProxyRequest(
     return json(400, { error: 'Malformed payload' });
   }
 
+  const structuredOutputValidation = validateStructuredOutputPayload(parsed, payload);
+  if (!structuredOutputValidation.ok) {
+    return json(400, {
+      error: structuredOutputValidation.error,
+      requestId,
+      failureKind: structuredOutputValidation.failureKind,
+    });
+  }
+  if (structuredOutputValidation.contract && !payload.structured) {
+    payload.structuredOutput = structuredOutputValidation.contract;
+  }
+
   if (operation) {
     payload.operation = operation;
     if (requestId !== operation.requestId) {
@@ -1185,7 +1290,9 @@ export async function handleProxyRequest(
       'usage' | 'finishReason' | 'sources' | 'search' | 'stepCount' | 'toolCallCount'
     >;
 
-    if (payload.structured && transport.generateStructured) {
+    const structuredContract = payload.structuredOutput
+      ?? (payload.structured ? { kind: 'course', version: 1 } as const : undefined);
+    if (structuredContract && transport.generateStructured) {
       // Structured output — the transport streams the upstream call
       // through transport.generateStructured so bytes keep flowing and the
       // CF origin-timeout can't fire. The generic strict structured endpoint
@@ -1193,7 +1300,10 @@ export async function handleProxyRequest(
       // stricter than the saved-course schema: sections must be KNOWN types
       // only (no UnknownSectionSchema arm), and meta.estimatedHours self-heals
       // via `.catch(1)`.
-      const result = await transport.generateStructured(transportReq, GenerationCourseSchemaSchema);
+      const schema = structuredContract.kind === 'course'
+        ? GenerationCourseSchemaSchema
+        : resolveStructuredOutputSchema(structuredContract);
+      const result = await transport.generateStructured(transportReq, schema);
       responseMetadata = result;
       responsePayload = {
         content: result.content,

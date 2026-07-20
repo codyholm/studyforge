@@ -317,7 +317,13 @@ export function logCompletionError(options: {
     modelId: options.payload.modelId,
     authType: options.authType,
     requestId: options.requestId,
-    structured: Boolean(options.payload.structured),
+    structured: Boolean(options.payload.structured || options.payload.structuredOutput),
+    ...((options.payload.structured || options.payload.structuredOutput)
+      ? {
+          structuredOutputKind: options.payload.structuredOutput?.kind ?? 'course',
+          structuredOutputVersion: options.payload.structuredOutput?.version ?? 1,
+        }
+      : {}),
     stream: Boolean(options.payload.stream),
     toolsRequested: options.payload.request.tools ?? [],
     maxTokens: options.payload.request.maxTokens,
@@ -347,6 +353,10 @@ export function logCompletionError(options: {
       stage,
       providerId: options.payload.providerId,
       modelId: options.payload.modelId,
+      structuredOutputKind: options.payload.structuredOutput?.kind
+        ?? (options.payload.structured ? 'course' : undefined),
+      structuredOutputVersion: options.payload.structuredOutput?.version
+        ?? (options.payload.structured ? 1 : undefined),
       ...(operation ? { operation } : {}),
     },
   });

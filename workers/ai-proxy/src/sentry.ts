@@ -32,6 +32,8 @@ export interface SentryEventMeta {
   stage: string;
   providerId: string;
   modelId: string;
+  structuredOutputKind?: string;
+  structuredOutputVersion?: number;
   operation?: GenerationOperationContext;
 }
 
@@ -114,6 +116,12 @@ export function buildCompletionErrorEvent(
   };
   if (meta.requestId) {
     tags.request_id = capTagValue(meta.requestId);
+  }
+  if (meta.structuredOutputKind) {
+    tags.structured_output_kind = capTagValue(meta.structuredOutputKind);
+  }
+  if (meta.structuredOutputVersion !== undefined) {
+    tags.structured_output_version = capTagValue(String(meta.structuredOutputVersion));
   }
   if (summary.upstreamUrlHost) {
     tags.upstream_host = capTagValue(summary.upstreamUrlHost);

@@ -16,7 +16,7 @@ export function inferStage(payload: ProxyCompletionRequest): ProxyCompletionRequ
   // or hostile value must fall through to inference/'unknown' rather than ride
   // uncapped into the Sentry event message and grouping key.
   if (payload.stage && isKnownStage(payload.stage)) return payload.stage;
-  if (payload.structured) return 'generation';
+  if (payload.structured || payload.structuredOutput?.kind === 'course') return 'generation';
   if (payload.request.tools?.includes('web_search')) return 'research';
 
   const system = payload.request.system?.toLowerCase() ?? '';
@@ -74,7 +74,13 @@ export function logCompletionUsage(options: {
           operationAttempt: operation.attempt,
         }
       : {}),
-    structured: Boolean(payload.structured),
+    structured: Boolean(payload.structured || payload.structuredOutput),
+    ...((payload.structured || payload.structuredOutput)
+      ? {
+          structuredOutputKind: payload.structuredOutput?.kind ?? 'course',
+          structuredOutputVersion: payload.structuredOutput?.version ?? 1,
+        }
+      : {}),
     stream: Boolean(payload.stream),
     toolsRequested: payload.request.tools ?? [],
     toolCallCount: result.toolCallCount ?? 0,

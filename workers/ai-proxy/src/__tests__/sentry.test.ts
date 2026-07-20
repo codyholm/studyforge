@@ -378,6 +378,8 @@ describe('operation-aware completion error telemetry', () => {
         'request_id',
         'source',
         'stage',
+        'structured_output_kind',
+        'structured_output_version',
         'upstream_status',
       ].sort(),
     );

@@ -1196,6 +1196,85 @@ describe('handleProxyRequest', () => {
       });
     });
 
+    describe('closed structured output descriptors', () => {
+      it('resolves a valid stage-compatible descriptor before provider dispatch', async () => {
+        const structuredSpy = vi.spyOn(VercelAITransport.prototype, 'generateStructured');
+        const req = createRequest({
+          body: {
+            stage: 'analysis',
+            providerId: 'anthropic',
+            modelId: 'claude-sonnet',
+            structuredOutput: { kind: 'analysis-plan-draft', version: 1 },
+            request: { messages: [{ role: 'user', content: 'Plan' }], maxTokens: 1000 },
+          },
+        });
+
+        const res = await handleProxyRequest(req, defaultEnv);
+
+        expect(res.status).toBe(200);
+        expect(structuredSpy).toHaveBeenCalledTimes(1);
+        expect(structuredSpy.mock.calls[0][1]).toBeDefined();
+      });
+
+      it.each([
+        [{ kind: 'analysis-plan-draft', version: 1, schema: {} }, 'invalid-structured-output-contract'],
+        [{ kind: 'generation-flashcards-draft', version: 2, requestedCount: 13 }, 'invalid-structured-output-contract'],
+        [{ kind: 'unknown', version: 1 }, 'invalid-structured-output-contract'],
+      ])('rejects malformed descriptor %j before provider dispatch', async (structuredOutput, failureKind) => {
+        const structuredSpy = vi.spyOn(VercelAITransport.prototype, 'generateStructured');
+        const res = await handleProxyRequest(createRequest({
+          body: {
+            stage: 'analysis',
+            providerId: 'anthropic',
+            modelId: 'claude-sonnet',
+            structuredOutput,
+            request: { messages: [{ role: 'user', content: 'Plan' }] },
+          },
+        }), defaultEnv);
+
+        expect(res.status).toBe(400);
+        await expect(res.json()).resolves.toMatchObject({ failureKind });
+        expect(structuredSpy).not.toHaveBeenCalled();
+      });
+
+      it('rejects stage mismatch, mixed legacy flags, and client-authored schemas', async () => {
+        const structuredSpy = vi.spyOn(VercelAITransport.prototype, 'generateStructured');
+        const bodies = [
+          {
+            stage: 'research',
+            structuredOutput: { kind: 'analysis-plan-draft', version: 1 },
+          },
+          {
+            stage: 'analysis',
+            structured: true,
+            structuredOutput: { kind: 'analysis-plan-draft', version: 1 },
+          },
+          {
+            stage: 'analysis',
+            structured: 'true',
+          },
+          {
+            stage: 'analysis',
+            structuredOutput: { kind: 'analysis-plan-draft', version: 1 },
+            jsonSchema: { type: 'object' },
+          },
+        ];
+
+        for (const body of bodies) {
+          const res = await handleProxyRequest(createRequest({
+            body: {
+              providerId: 'anthropic',
+              modelId: 'claude-sonnet',
+              request: { messages: [{ role: 'user', content: 'Plan' }] },
+              ...body,
+            },
+          }), defaultEnv);
+          expect(res.status).toBe(400);
+        }
+        expect(structuredSpy).not.toHaveBeenCalled();
+      });
+    });
+
     describe('Sentry emission', () => {
       it('emits a Sentry envelope carrying requestId and failureKind when SENTRY_DSN is set', async () => {
         const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
