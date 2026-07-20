@@ -155,6 +155,8 @@ export interface ProxyCompletionResponse {
   };
   finishReason?: string;
   sources?: Array<{ url: string; title?: string }>;
+  stepCount?: number;
+  toolCallCount?: number;
 }
 
 export type SourceOrigin = 'user' | 'research';

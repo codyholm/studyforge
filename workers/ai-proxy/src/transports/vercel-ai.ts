@@ -25,12 +25,15 @@ import type {
 } from '../search/types.js';
 import { WebSearchError } from '../search/types.js';
 import type {
+  ResearchAgentOptions,
+  ResearchAgentResult,
   Transport,
   TransportRequest,
   TransportResult,
   StreamChunk,
   TransportSearchMetadata,
 } from './types.js';
+import { runResearchAgent } from '../research-agent.js';
 
 const AI_SDK_MAX_RETRIES = 0;
 const AI_SDK_CALL_TIMEOUT_MS = AI_BUDGETS.requestTimeoutMs;
@@ -449,6 +452,18 @@ export class VercelAITransport implements Transport {
 
   constructor(options: VercelAITransportOptions = {}) {
     this.syntheticSearch = options.syntheticSearch ?? new SyntheticSearchAdapter();
+  }
+
+  async runResearch(
+    request: TransportRequest,
+    options: ResearchAgentOptions,
+  ): Promise<ResearchAgentResult> {
+    return runResearchAgent(request, {
+      ...options,
+      model: getModel(request.providerId, request.apiKey, request.modelId, request.baseURL),
+      search: this.syntheticSearch,
+      providerOptions: compatStructuredOutputProviderOptions(request.providerId),
+    });
   }
 
   async complete(request: TransportRequest): Promise<TransportResult> {

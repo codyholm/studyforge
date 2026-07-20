@@ -18,6 +18,20 @@ export interface TransportSearchMetadata {
   error?: string;
 }
 
+export interface TransportResearchMetadata {
+  searchQueryCount: number;
+  searchResultCount: number;
+  inspectedSuccessCount: number;
+  inspectedFailureCount: number;
+  evidenceBytes: number;
+}
+
+export interface ResearchAgentOptions {
+  internalSearchKey: string;
+  internalSearchBaseURL: string;
+  timeoutMs: number;
+}
+
 export interface TransportRequest {
   providerId: string;
   apiKey: string;
@@ -37,10 +51,15 @@ export interface TransportResult {
   finishReason?: string;
   sources?: Array<{ url: string; title?: string }>;
   search?: TransportSearchMetadata;
+  research?: TransportResearchMetadata;
   stepCount?: number;
   toolCallCount?: number;
   raw?: unknown;
 }
+
+export type ResearchAgentResult = TransportResult & {
+  research: TransportResearchMetadata;
+};
 
 export interface StreamChunk {
   done: boolean;
@@ -57,4 +76,5 @@ export interface Transport {
   complete(request: TransportRequest): Promise<TransportResult>;
   stream(request: TransportRequest): AsyncGenerator<StreamChunk>;
   generateStructured?<T>(request: TransportRequest, schema: ZodSchema<T>): Promise<TransportResult>;
+  runResearch?(request: TransportRequest, options: ResearchAgentOptions): Promise<ResearchAgentResult>;
 }

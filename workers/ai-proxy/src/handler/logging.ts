@@ -36,7 +36,7 @@ function countSources(result: { sources?: Array<{ url: string; title?: string }>
 
 export function logCompletionUsage(options: {
   payload: ProxyCompletionRequest;
-  result: Pick<TransportResult, 'usage' | 'finishReason' | 'sources' | 'search' | 'stepCount' | 'toolCallCount'>;
+  result: Pick<TransportResult, 'usage' | 'finishReason' | 'sources' | 'search' | 'research' | 'stepCount' | 'toolCallCount'>;
   authType: AuthType;
   durationMs: number;
   bodyChars: number;
@@ -91,6 +91,15 @@ export function logCompletionUsage(options: {
     searchDurationMs: result.search?.durationMs,
     searchError: result.search?.error,
     stepCount: result.stepCount ?? 1,
+    ...(result.research
+      ? {
+          researchSearchQueryCount: result.research.searchQueryCount,
+          researchSearchResultCount: result.research.searchResultCount,
+          researchInspectedSuccessCount: result.research.inspectedSuccessCount,
+          researchInspectedFailureCount: result.research.inspectedFailureCount,
+          researchEvidenceBytes: result.research.evidenceBytes,
+        }
+      : {}),
     inputTokens: usage.inputTokens,
     outputTokens: usage.outputTokens,
     totalTokens: usage.inputTokens + usage.outputTokens,

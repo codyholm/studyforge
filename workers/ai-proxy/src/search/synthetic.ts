@@ -59,6 +59,12 @@ export class SyntheticSearchAdapter implements WebSearchAdapter {
       return buildResponse(query, [], startedAt, 0);
     }
 
+    if (request.consumeSubrequest && !request.consumeSubrequest()) {
+      throw new WebSearchError('Research subrequest budget exhausted', {
+        provider: 'synthetic',
+      });
+    }
+
     const response = await this.fetchImpl(syntheticSearchEndpoint(request.baseURL), {
       method: 'POST',
       headers: {

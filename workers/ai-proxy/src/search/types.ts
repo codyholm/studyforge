@@ -13,6 +13,7 @@ export interface WebSearchRequest {
   query: string;
   maxResults?: number;
   signal?: AbortSignal;
+  consumeSubrequest?: () => boolean;
 }
 
 export interface WebSearchMetadata {

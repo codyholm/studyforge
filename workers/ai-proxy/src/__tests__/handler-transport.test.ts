@@ -116,6 +116,28 @@ vi.mock('../transports/vercel-ai.js', () => ({
         toolCallCount: 0,
       };
     }
+    async runResearch(
+      _request: unknown,
+      options: { internalSearchKey: string; internalSearchBaseURL: string },
+    ) {
+      if (options.internalSearchKey !== 'proxy-key') {
+        throw new Error('wrong internal search key');
+      }
+      return {
+        content: JSON.stringify({ overview: '', themes: [], candidates: [], diagnostics: {} }),
+        usage: { inputTokens: 30, outputTokens: 10 },
+        finishReason: 'stop',
+        stepCount: 2,
+        toolCallCount: 1,
+        research: {
+          searchQueryCount: 1,
+          searchResultCount: 0,
+          inspectedSuccessCount: 0,
+          inspectedFailureCount: 0,
+          evidenceBytes: 0,
+        },
+      };
+    }
     async generateStructured(request: { modelId: string }, schema: { parse(value: unknown): unknown }) {
       if (request.modelId === 'throw-structured') {
         const error = new Error('upstream timed out');
@@ -682,6 +704,8 @@ describe('handleProxyRequest', () => {
         content: 'mock response',
         usage: { inputTokens: 10, outputTokens: 20 },
         finishReason: 'stop',
+        stepCount: 1,
+        toolCallCount: 0,
       });
       expect(completeSpy).toHaveBeenCalledTimes(2);
 
@@ -1197,6 +1221,23 @@ describe('handleProxyRequest', () => {
     });
 
     describe('closed structured output descriptors', () => {
+      it('dispatches research descriptors to the bounded research operation', async () => {
+        const response = await handleProxyRequest(createRequest({
+          body: {
+            stage: 'research',
+            providerId: 'synthetic',
+            modelId: 'nemotron',
+            structuredOutput: { kind: 'research-report-draft', version: 1 },
+            request: { messages: [{ role: 'user', content: 'topic' }] },
+          },
+        }), defaultEnv);
+
+        expect(response.status).toBe(200);
+        const body = await response.json() as { content: string; usage: unknown };
+        expect(JSON.parse(body.content)).toMatchObject({ overview: '', candidates: [] });
+        expect(body.usage).toEqual({ inputTokens: 30, outputTokens: 10 });
+      });
+
       it('resolves a valid stage-compatible descriptor before provider dispatch', async () => {
         const structuredSpy = vi.spyOn(VercelAITransport.prototype, 'generateStructured');
         const req = createRequest({

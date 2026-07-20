@@ -1287,12 +1287,33 @@ export async function handleProxyRequest(
     let responsePayload: ProxyCompletionResponse;
     let responseMetadata: Pick<
       TransportResult,
-      'usage' | 'finishReason' | 'sources' | 'search' | 'stepCount' | 'toolCallCount'
+      'usage' | 'finishReason' | 'sources' | 'search' | 'research' | 'stepCount' | 'toolCallCount'
     >;
 
     const structuredContract = payload.structuredOutput
       ?? (payload.structured ? { kind: 'course', version: 1 } as const : undefined);
-    if (structuredContract && transport.generateStructured) {
+    if (structuredContract?.kind === 'research-report-draft') {
+      if (!transport.runResearch) {
+        throw new Error('Selected transport does not support research operations.');
+      }
+      const internalSearchKey = env.SYNTHETIC_API_KEY;
+      if (!internalSearchKey) {
+        throw new Error('Internal Synthetic search key is not configured.');
+      }
+      const result = await transport.runResearch(transportReq, {
+        internalSearchKey,
+        internalSearchBaseURL: env.SYNTHETIC_BASE_URL ?? 'https://api.synthetic.new/openai/v1',
+        timeoutMs: AI_BUDGETS.requestTimeoutMs,
+      });
+      responseMetadata = result;
+      responsePayload = {
+        content: result.content,
+        usage: result.usage,
+        finishReason: result.finishReason,
+        stepCount: result.stepCount,
+        toolCallCount: result.toolCallCount,
+      };
+    } else if (structuredContract && transport.generateStructured) {
       // Structured output — the transport streams the upstream call
       // through transport.generateStructured so bytes keep flowing and the
       // CF origin-timeout can't fire. The generic strict structured endpoint
@@ -1310,6 +1331,8 @@ export async function handleProxyRequest(
         usage: result.usage,
         finishReason: result.finishReason,
         sources: result.sources,
+        stepCount: result.stepCount,
+        toolCallCount: result.toolCallCount,
       };
     } else if (payload.stream) {
       // Streaming — convert transport stream to SSE format.
@@ -1390,6 +1413,8 @@ export async function handleProxyRequest(
         usage: result.usage,
         finishReason: result.finishReason,
         sources: result.sources,
+        stepCount: result.stepCount,
+        toolCallCount: result.toolCallCount,
       };
     }
 
