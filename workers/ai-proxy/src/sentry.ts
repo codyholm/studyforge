@@ -126,6 +126,12 @@ export function buildCompletionErrorEvent(
   if (summary.upstreamUrlHost) {
     tags.upstream_host = capTagValue(summary.upstreamUrlHost);
   }
+  if (
+    summary.failureKind === 'schema-validation'
+    || summary.failureKind === 'sdk-no-object-generated'
+  ) {
+    tags.schema_failure_category = capTagValue(summary.failureKind);
+  }
   if (typeof summary.statusCode === 'number') {
     tags.upstream_status = String(summary.statusCode);
   }

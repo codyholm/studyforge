@@ -1222,6 +1222,7 @@ describe('handleProxyRequest', () => {
 
     describe('closed structured output descriptors', () => {
       it('dispatches research descriptors to the bounded research operation', async () => {
+        const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
         const response = await handleProxyRequest(createRequest({
           body: {
             stage: 'research',
@@ -1236,6 +1237,24 @@ describe('handleProxyRequest', () => {
         const body = await response.json() as { content: string; usage: unknown };
         expect(JSON.parse(body.content)).toMatchObject({ overview: '', candidates: [] });
         expect(body.usage).toEqual({ inputTokens: 30, outputTokens: 10 });
+        const usage = logSpy.mock.calls.find(([payload]) => (
+          typeof payload === 'object'
+          && payload !== null
+          && (payload as Record<string, unknown>).event === 'completion_usage'
+        ))?.[0] as Record<string, unknown>;
+        expect(usage).toMatchObject({
+          stage: 'research',
+          providerId: 'synthetic',
+          modelId: 'nemotron',
+          structuredOutputKind: 'research-report-draft',
+          structuredOutputVersion: 1,
+          stepCount: 2,
+          toolCallCount: 1,
+          researchSearchSuccessCount: 1,
+          researchSearchFailureCount: 0,
+          researchInspectedSuccessCount: 0,
+          researchInspectedFailureCount: 0,
+        });
       });
 
       it('resolves a valid stage-compatible descriptor before provider dispatch', async () => {

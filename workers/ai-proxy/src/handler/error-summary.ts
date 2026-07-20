@@ -310,6 +310,10 @@ export function logCompletionError(options: {
   const summary = summarizeCompletionError(options.error);
   const stage = inferStage(options.payload) ?? 'unknown';
   const operation = options.operation;
+  const schemaFailureCategory = summary.failureKind === 'schema-validation'
+    || summary.failureKind === 'sdk-no-object-generated'
+    ? summary.failureKind
+    : undefined;
   console.error({
     event: 'completion_error',
     stage,
@@ -329,6 +333,7 @@ export function logCompletionError(options: {
     maxTokens: options.payload.request.maxTokens,
     bodyChars: options.bodyChars,
     durationMs: options.durationMs,
+    schemaFailureCategory,
     ...(operation
       ? {
           generationId: operation.generationId,

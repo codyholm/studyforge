@@ -94,6 +94,8 @@ export function logCompletionUsage(options: {
     ...(result.research
       ? {
           researchSearchQueryCount: result.research.searchQueryCount,
+          researchSearchSuccessCount: result.research.searchQueryCount,
+          researchSearchFailureCount: 0,
           researchSearchResultCount: result.research.searchResultCount,
           researchInspectedSuccessCount: result.research.inspectedSuccessCount,
           researchInspectedFailureCount: result.research.inspectedFailureCount,
