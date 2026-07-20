@@ -1,8 +1,15 @@
 import { z } from 'zod';
 
-import { KNOWN_SECTION_TYPES } from './course.schema.js';
-
-const KnownSectionTypeSchema = z.enum(KNOWN_SECTION_TYPES);
+const KnownSectionTypeSchema = z.enum([
+  'overview',
+  'reference-cards',
+  'reference-table',
+  'glossary',
+  'code-lab',
+  'deep-dive',
+  'checklist',
+  'comparison',
+]);
 
 export const StructuredOutputContractSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('course'), version: z.literal(1) }).strict(),

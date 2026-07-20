@@ -1,11 +1,5 @@
 import { z } from 'zod';
 
-import {
-  COURSE_TYPE_VALUES,
-  DIFFICULTY_VALUES,
-  KNOWN_SECTION_TYPES,
-} from './course.schema.js';
-
 const nonEmpty = z.string().trim().min(1);
 const uniqueSourceIds = z.array(nonEmpty.max(128)).max(8).refine(
   (values) => new Set(values).size === values.length,
@@ -14,15 +8,24 @@ const uniqueSourceIds = z.array(nonEmpty.max(128)).max(8).refine(
 
 export const AnalysisPlanDraftSchema = z.object({
   subject: nonEmpty.max(200),
-  difficulty: z.enum(DIFFICULTY_VALUES),
-  courseType: z.enum(COURSE_TYPE_VALUES),
+  difficulty: z.enum(['beginner', 'intermediate', 'advanced', 'mixed']),
+  courseType: z.enum(['full-course', 'assessment', 'certification', 'quick-reference', 'custom']),
   hasCode: z.boolean(),
   codeLanguages: z.array(nonEmpty.max(64)).max(8),
   materialVolume: z.enum(['minimal', 'moderate', 'extensive']),
   tabs: z.array(z.object({
     title: nonEmpty.max(200),
     sections: z.array(z.object({
-      type: z.enum(KNOWN_SECTION_TYPES),
+      type: z.enum([
+        'overview',
+        'reference-cards',
+        'reference-table',
+        'glossary',
+        'code-lab',
+        'deep-dive',
+        'checklist',
+        'comparison',
+      ]),
       title: nonEmpty.max(200),
       sourceBrief: nonEmpty.max(2_000),
       sourceIds: uniqueSourceIds,
