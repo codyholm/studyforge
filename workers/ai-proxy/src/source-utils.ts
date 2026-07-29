@@ -446,12 +446,22 @@ export type ResearchInspectionResult =
   | { ok: true; text: string; title?: string; finalUrl: string; contentType?: string }
   | { ok: false; reason: SourceVerifyFailureReason; message: string; status?: number };
 
-function utf8Prefix(text: string, maxBytes: number): string {
+export function utf8Prefix(text: string, maxBytes: number): string {
   const encoded = new TextEncoder().encode(text);
   if (encoded.byteLength <= maxBytes) {
     return text;
   }
-  return new TextDecoder('utf-8', { fatal: false }).decode(encoded.slice(0, maxBytes));
+
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  let prefixBytes = Math.max(0, maxBytes);
+  while (prefixBytes > 0) {
+    try {
+      return decoder.decode(encoded.subarray(0, prefixBytes));
+    } catch {
+      prefixBytes -= 1;
+    }
+  }
+  return '';
 }
 
 export async function inspectReadableSourceUrl(

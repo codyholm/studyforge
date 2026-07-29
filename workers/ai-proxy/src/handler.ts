@@ -1324,7 +1324,7 @@ export async function handleProxyRequest(
       const schema = structuredContract.kind === 'course'
         ? GenerationCourseSchemaSchema
         : resolveStructuredOutputSchema(structuredContract);
-      const result = await transport.generateStructured(transportReq, schema);
+      const result = await transport.generateStructured(transportReq, schema, structuredContract);
       responseMetadata = result;
       responsePayload = {
         content: result.content,

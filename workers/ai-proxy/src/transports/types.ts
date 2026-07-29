@@ -1,4 +1,5 @@
 import type { ZodSchema } from 'zod';
+import type { StructuredOutputContract } from '../../../../data/schema/structured-output-contract.js';
 
 export interface TransportMessage {
   role: 'system' | 'user' | 'assistant' | 'tool';
@@ -75,6 +76,10 @@ export interface Transport {
   readonly name: string;
   complete(request: TransportRequest): Promise<TransportResult>;
   stream(request: TransportRequest): AsyncGenerator<StreamChunk>;
-  generateStructured?<T>(request: TransportRequest, schema: ZodSchema<T>): Promise<TransportResult>;
+  generateStructured?<T>(
+    request: TransportRequest,
+    schema: ZodSchema<T>,
+    contract?: StructuredOutputContract,
+  ): Promise<TransportResult>;
   runResearch?(request: TransportRequest, options: ResearchAgentOptions): Promise<ResearchAgentResult>;
 }

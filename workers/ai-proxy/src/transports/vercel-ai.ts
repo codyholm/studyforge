@@ -11,6 +11,7 @@ import { createGoogleGenerativeAI } from '@ai-sdk/google';
 import { createOpenAI } from '@ai-sdk/openai';
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import type { ZodSchema } from 'zod';
+import type { StructuredOutputContract } from '../../../../data/schema/structured-output-contract.js';
 import { parseLlmJsonObject } from '../llm-json.js';
 import { AI_BUDGETS } from '../budgets.js';
 import {
@@ -536,15 +537,18 @@ export class VercelAITransport implements Transport {
   async generateStructured<T>(
     request: TransportRequest,
     schema: ZodSchema<T>,
+    contract?: StructuredOutputContract,
   ): Promise<TransportResult> {
     // Web search tools are incompatible with generateObject(). Structured
     // output is used for generation, not research, so no tools here.
     const model = getModel(request.providerId, request.apiKey, request.modelId, request.baseURL);
-    const messages = appendToLastUserMessage(
-      buildMessages(request),
-      STRUCTURED_SIZE_BUDGET,
-      '\n',
-    );
+    const messages = contract?.kind === 'course'
+      ? appendToLastUserMessage(
+          buildMessages(request),
+          STRUCTURED_SIZE_BUDGET,
+          '\n',
+        )
+      : buildMessages(request);
 
     // One provider-agnostic generateObject() path for every provider. Native
     // SDKs (anthropic/google/openai) emit their own strict-by-default
