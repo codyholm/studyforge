@@ -682,7 +682,7 @@ describe('VercelAITransport', () => {
       expect(anthropicCallArgs.providerOptions).toBeUndefined();
     });
 
-    it('appends the structured size budget to the last user message for every provider (uniform, not Synthetic-only)', async () => {
+    it('appends the full-course size budget only for the retained course contract', async () => {
       const { generateObject } = await import('ai');
       const { z } = await import('zod');
       const schema = z.object({ title: z.string() });
@@ -693,6 +693,7 @@ describe('VercelAITransport', () => {
           modelId: 'hf:moonshotai/Kimi-K2.6',
         }),
         schema,
+        { kind: 'course', version: 1 },
       );
 
       const syntheticCallArgs = (generateObject as ReturnType<typeof vi.fn>).mock.calls[0][0] as {
@@ -706,12 +707,44 @@ describe('VercelAITransport', () => {
       await transport.generateStructured!(
         createRequest({ providerId: 'anthropic', modelId: 'claude-sonnet' }),
         schema,
+        { kind: 'course', version: 1 },
       );
 
       const anthropicCallArgs = (generateObject as ReturnType<typeof vi.fn>).mock.calls[0][0] as {
         messages: Array<{ role: string; content: string }>;
       };
       expect(anthropicCallArgs.messages.at(-1)?.content).toContain('## Production Size Budget');
+    });
+
+    it.each([
+      ['analysis', { kind: 'analysis-plan-draft', version: 1 }],
+      ['section', { kind: 'generation-section-draft', version: 2, sectionType: 'overview' }],
+      ['flashcards', { kind: 'generation-flashcards-draft', version: 2, requestedCount: 4 }],
+      ['core quiz', { kind: 'generation-quiz-draft', version: 2, requestedCount: 4 }],
+      ['extra quiz', { kind: 'extra-quiz-draft', version: 1, requestedCount: 20 }],
+    ] as const)('keeps legacy full-course instructions out of %s structured requests', async (
+      _label,
+      contract,
+    ) => {
+      const { generateObject } = await import('ai');
+      const { z } = await import('zod');
+      const schema = z.object({ title: z.string() });
+      const contractInstruction = `CONTRACT_SPECIFIC_${contract.kind}`;
+
+      await transport.generateStructured!(
+        createRequest({ messages: [{ role: 'user', content: contractInstruction }] }),
+        schema,
+        contract,
+      );
+
+      const callArgs = (generateObject as ReturnType<typeof vi.fn>).mock.calls[0][0] as {
+        messages: Array<{ role: string; content: string }>;
+      };
+      const userMessage = callArgs.messages.at(-1)?.content;
+      expect(userMessage).toContain(contractInstruction);
+      expect(userMessage).not.toContain('## Production Size Budget');
+      expect(userMessage).not.toContain('Return one complete, valid CourseSchema JSON object');
+      expect(userMessage).not.toContain('Generate 10 to 12 quiz questions total');
     });
 
     it('provides experimental_repairText that repairs fenced/trailing-comma JSON and returns null for unparseable prose', async () => {

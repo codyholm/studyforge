@@ -116,6 +116,28 @@ vi.mock('../transports/vercel-ai.js', () => ({
         toolCallCount: 0,
       };
     }
+    async runResearch(
+      _request: unknown,
+      options: { internalSearchKey: string; internalSearchBaseURL: string },
+    ) {
+      if (options.internalSearchKey !== 'proxy-key') {
+        throw new Error('wrong internal search key');
+      }
+      return {
+        content: JSON.stringify({ overview: '', themes: [], candidates: [], diagnostics: {} }),
+        usage: { inputTokens: 30, outputTokens: 10 },
+        finishReason: 'stop',
+        stepCount: 2,
+        toolCallCount: 1,
+        research: {
+          searchQueryCount: 1,
+          searchResultCount: 0,
+          inspectedSuccessCount: 0,
+          inspectedFailureCount: 0,
+          evidenceBytes: 0,
+        },
+      };
+    }
     async generateStructured(request: { modelId: string }, schema: { parse(value: unknown): unknown }) {
       if (request.modelId === 'throw-structured') {
         const error = new Error('upstream timed out');
@@ -682,6 +704,8 @@ describe('handleProxyRequest', () => {
         content: 'mock response',
         usage: { inputTokens: 10, outputTokens: 20 },
         finishReason: 'stop',
+        stepCount: 1,
+        toolCallCount: 0,
       });
       expect(completeSpy).toHaveBeenCalledTimes(2);
 
@@ -745,6 +769,7 @@ describe('handleProxyRequest', () => {
       expect(structuredSpy).toHaveBeenCalledWith(
         expectedTransportRequest,
         expect.anything(),
+        { kind: 'course', version: 1 },
       );
     });
 
@@ -1193,6 +1218,142 @@ describe('handleProxyRequest', () => {
         temperature: undefined,
         responseFormat: undefined,
         tools: undefined,
+      });
+    });
+
+    describe('closed structured output descriptors', () => {
+      it('dispatches research descriptors to the bounded research operation', async () => {
+        const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+        const response = await handleProxyRequest(createRequest({
+          body: {
+            stage: 'research',
+            providerId: 'synthetic',
+            modelId: 'nemotron',
+            structuredOutput: { kind: 'research-report-draft', version: 1 },
+            request: { messages: [{ role: 'user', content: 'topic' }] },
+          },
+        }), defaultEnv);
+
+        expect(response.status).toBe(200);
+        const body = await response.json() as { content: string; usage: unknown };
+        expect(JSON.parse(body.content)).toMatchObject({ overview: '', candidates: [] });
+        expect(body.usage).toEqual({ inputTokens: 30, outputTokens: 10 });
+        const usage = logSpy.mock.calls.find(([payload]) => (
+          typeof payload === 'object'
+          && payload !== null
+          && (payload as Record<string, unknown>).event === 'completion_usage'
+        ))?.[0] as Record<string, unknown>;
+        expect(usage).toMatchObject({
+          stage: 'research',
+          providerId: 'synthetic',
+          modelId: 'nemotron',
+          structuredOutputKind: 'research-report-draft',
+          structuredOutputVersion: 1,
+          stepCount: 2,
+          toolCallCount: 1,
+          researchSearchSuccessCount: 1,
+          researchSearchFailureCount: 0,
+          researchInspectedSuccessCount: 0,
+          researchInspectedFailureCount: 0,
+        });
+      });
+
+      it('keeps bounded research on its tool-capable transport under the fetch override', async () => {
+        const researchSpy = vi.spyOn(VercelAITransport.prototype, 'runResearch');
+        const fetchSpy = vi.spyOn(FetchTransport.prototype, 'complete');
+        const response = await handleProxyRequest(createRequest({
+          body: {
+            stage: 'research',
+            providerId: 'synthetic',
+            modelId: 'nemotron',
+            structuredOutput: { kind: 'research-report-draft', version: 1 },
+            request: { messages: [{ role: 'user', content: 'topic' }] },
+          },
+        }), {
+          ...defaultEnv,
+          TRANSPORT_OVERRIDE: 'fetch',
+        });
+
+        expect(response.status).toBe(200);
+        expect(researchSpy).toHaveBeenCalledTimes(1);
+        expect(fetchSpy).not.toHaveBeenCalled();
+      });
+
+      it('resolves a valid stage-compatible descriptor before provider dispatch', async () => {
+        const structuredSpy = vi.spyOn(VercelAITransport.prototype, 'generateStructured');
+        const req = createRequest({
+          body: {
+            stage: 'analysis',
+            providerId: 'anthropic',
+            modelId: 'claude-sonnet',
+            structuredOutput: { kind: 'analysis-plan-draft', version: 1 },
+            request: { messages: [{ role: 'user', content: 'Plan' }], maxTokens: 1000 },
+          },
+        });
+
+        const res = await handleProxyRequest(req, defaultEnv);
+
+        expect(res.status).toBe(200);
+        expect(structuredSpy).toHaveBeenCalledTimes(1);
+        expect(structuredSpy.mock.calls[0][1]).toBeDefined();
+      });
+
+      it.each([
+        [{ kind: 'analysis-plan-draft', version: 1, schema: {} }, 'invalid-structured-output-contract'],
+        [{ kind: 'generation-flashcards-draft', version: 2, requestedCount: 13 }, 'invalid-structured-output-contract'],
+        [{ kind: 'unknown', version: 1 }, 'invalid-structured-output-contract'],
+      ])('rejects malformed descriptor %j before provider dispatch', async (structuredOutput, failureKind) => {
+        const structuredSpy = vi.spyOn(VercelAITransport.prototype, 'generateStructured');
+        const res = await handleProxyRequest(createRequest({
+          body: {
+            stage: 'analysis',
+            providerId: 'anthropic',
+            modelId: 'claude-sonnet',
+            structuredOutput,
+            request: { messages: [{ role: 'user', content: 'Plan' }] },
+          },
+        }), defaultEnv);
+
+        expect(res.status).toBe(400);
+        await expect(res.json()).resolves.toMatchObject({ failureKind });
+        expect(structuredSpy).not.toHaveBeenCalled();
+      });
+
+      it('rejects stage mismatch, mixed legacy flags, and client-authored schemas', async () => {
+        const structuredSpy = vi.spyOn(VercelAITransport.prototype, 'generateStructured');
+        const bodies = [
+          {
+            stage: 'research',
+            structuredOutput: { kind: 'analysis-plan-draft', version: 1 },
+          },
+          {
+            stage: 'analysis',
+            structured: true,
+            structuredOutput: { kind: 'analysis-plan-draft', version: 1 },
+          },
+          {
+            stage: 'analysis',
+            structured: 'true',
+          },
+          {
+            stage: 'analysis',
+            structuredOutput: { kind: 'analysis-plan-draft', version: 1 },
+            jsonSchema: { type: 'object' },
+          },
+        ];
+
+        for (const body of bodies) {
+          const res = await handleProxyRequest(createRequest({
+            body: {
+              providerId: 'anthropic',
+              modelId: 'claude-sonnet',
+              request: { messages: [{ role: 'user', content: 'Plan' }] },
+              ...body,
+            },
+          }), defaultEnv);
+          expect(res.status).toBe(400);
+        }
+        expect(structuredSpy).not.toHaveBeenCalled();
       });
     });
 

@@ -26,6 +26,10 @@ cp .dev.vars.example .dev.vars   # fill in real values; wrangler dev does not re
 npm run dev:cf                  # or: npm run dev:remote (wrangler dev --remote)
 ```
 
+For an existing uncommitted environment file, Wrangler 4 also supports
+`npm exec -- wrangler dev --env-file /absolute/path/to/.env`; never copy or
+commit that file into the repository.
+
 `npm run dev:cf` runs the real workerd runtime via `wrangler dev`, including
 the SQLite-backed `DeviceGuardDO`. these failures were workerd-only
 contracts invisible to vitest and the Node shim — a working local `wrangler
@@ -77,21 +81,26 @@ the deployed Worker and are never stored in `wrangler.toml` or this repo — inv
 reconciling them against the approved-provider matrix is a live operator action, not a code
 change.
 
-Synthetic uses the AI SDK OpenAI-compatible transport. The request body is
-adapted for Synthetic's chat completions shape by sending `max_tokens` as
-`max_completion_tokens`. The SDK's strict `json_schema` mode is not enabled for
-the current CourseSchema because Synthetic's grammar backend rejects some JSON
-Schema keywords emitted from our Zod schema.
+Synthetic uses the AI SDK OpenAI-compatible transport. The request body adapts
+`max_tokens` to `max_completion_tokens`. New product calls send a closed
+`structuredOutput` descriptor; `src/structured-output-catalog.ts` selects the
+server-owned Zod schema and the transport uses `generateText()` with
+`Output.object()`. The client cannot submit arbitrary JSON Schema. Legacy
+`structured: true` remains mapped to `course@1` for old clients.
 
-For non-streaming research requests that include `tools: ['web_search']`,
-Synthetic runs Worker-side search first: the proxy calls Synthetic
-`POST /v2/search`, injects candidate sources into the prompt context, then
-continues through the same AI SDK OpenAI-compatible chat completion path.
+Research uses `research-report-draft@1` and a Worker-owned bounded tool loop.
+Nemotron can issue at most three Synthetic `/v2/search` queries and inspect at
+most eight returned candidate IDs. Each inspection uses the same hardened URL,
+redirect, DNS, MIME, size, readability, timeout, and subrequest protections as
+source verification. Only successful inspected excerpts enter the evidence
+bundle; search-only or failed candidates cannot appear in the final report.
 
-AI generation budgets are shared from `../../constants/ai-budgets.ts`: 600s
-request/SDK timeout, 200k proxy request body guard, 150k structured-generation
-input cap, 32k research tokens, 32k analysis tokens, 32,768 structured course
-generation tokens, and 8k quiz-generation tokens.
+AI generation budgets are shared from `../../constants/ai-budgets.ts`. Current
+structured output limits are research 32k, analysis 32k, section 8k,
+flashcards 4k, core quiz 6k, extra quiz 8k, and legacy course 32,768 output
+tokens. The Worker still enforces the 200k request-body guard and provider-call
+deadline; the app additionally caps v2 milestone prompts at 65,536 UTF-8 bytes
+with at most 40 KiB of evidence and extra-quiz section projections at 32 KiB.
 
 ## Request auth model and BYOK header scope
 
@@ -267,7 +276,8 @@ npm exec -- wrangler tail            # or: wrangler tail --format=pretty
 A `completion_error` log line carries `requestId`, `stage`, `providerId`,
 `modelId`, `authType`, `structured`/`stream`, `bodyChars` (approximate request
 size), `durationMs`, a **bounded** `errorMessage`, a **redacted** `responseBodySnippet`,
-and a typed `failureKind`. `RetryError`s additionally carry `retryAttempts` and a
+the closed contract kind/version when present, `schemaFailureCategory` for
+schema/object failures, and a typed `failureKind`. `RetryError`s additionally carry `retryAttempts` and a
 one-level, fully-redacted `lastError` summary; `NoObjectGeneratedError`s carry
 `textChars` (the length of the failed model output — never its content).
 
@@ -299,3 +309,11 @@ bounded/redacted diagnostic string. Correlate a client report to a log line via 
 - `POST /chat/completions` (OpenAI-compatible alias)
 
 Both endpoints accept the StudyForge proxy payload and return normalized content/usage output.
+
+`POST /v1/complete` accepts legacy unstructured calls, legacy
+`structured: true` course-v1 calls, and the closed descriptor catalog:
+`research-report-draft@1`, `analysis-plan-draft@1`,
+`generation-section-draft@2`, `generation-flashcards-draft@2`,
+`generation-quiz-draft@2`, and `extra-quiz-draft@1`. Descriptor bounds include
+the section type and exact requested batch count; invalid or stage-incompatible
+descriptors return 400 before provider dispatch.

@@ -103,6 +103,14 @@ describe('classifyCompletionFailure', () => {
     expect(classifyCompletionFailure(error)).toBe('unknown');
   });
 
+  it('classifies fixed-code research protocol failures without inspecting content', () => {
+    const error = Object.assign(new Error('fixed protocol message'), {
+      name: 'ResearchProtocolError',
+      code: 'uninspected-report-candidate',
+    });
+    expect(classifyCompletionFailure(error)).toBe('research-protocol');
+  });
+
   it('classifies a plain Error with no status as unknown', () => {
     expect(classifyCompletionFailure(new Error('something broke'))).toBe('unknown');
   });

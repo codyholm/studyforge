@@ -1,4 +1,5 @@
 import type { ZodSchema } from 'zod';
+import type { StructuredOutputContract } from '../../../../data/schema/structured-output-contract.js';
 
 export interface TransportMessage {
   role: 'system' | 'user' | 'assistant' | 'tool';
@@ -16,6 +17,20 @@ export interface TransportSearchMetadata {
   resultCount: number;
   durationMs: number;
   error?: string;
+}
+
+export interface TransportResearchMetadata {
+  searchQueryCount: number;
+  searchResultCount: number;
+  inspectedSuccessCount: number;
+  inspectedFailureCount: number;
+  evidenceBytes: number;
+}
+
+export interface ResearchAgentOptions {
+  internalSearchKey: string;
+  internalSearchBaseURL: string;
+  timeoutMs: number;
 }
 
 export interface TransportRequest {
@@ -37,10 +52,15 @@ export interface TransportResult {
   finishReason?: string;
   sources?: Array<{ url: string; title?: string }>;
   search?: TransportSearchMetadata;
+  research?: TransportResearchMetadata;
   stepCount?: number;
   toolCallCount?: number;
   raw?: unknown;
 }
+
+export type ResearchAgentResult = TransportResult & {
+  research: TransportResearchMetadata;
+};
 
 export interface StreamChunk {
   done: boolean;
@@ -56,5 +76,10 @@ export interface Transport {
   readonly name: string;
   complete(request: TransportRequest): Promise<TransportResult>;
   stream(request: TransportRequest): AsyncGenerator<StreamChunk>;
-  generateStructured?<T>(request: TransportRequest, schema: ZodSchema<T>): Promise<TransportResult>;
+  generateStructured?<T>(
+    request: TransportRequest,
+    schema: ZodSchema<T>,
+    contract?: StructuredOutputContract,
+  ): Promise<TransportResult>;
+  runResearch?(request: TransportRequest, options: ResearchAgentOptions): Promise<ResearchAgentResult>;
 }

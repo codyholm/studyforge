@@ -2,7 +2,7 @@
  * Typed completion-failure taxonomy.
  *
  * `classifyCompletionFailure` is a pure function that buckets any error thrown
- * from the `/v1/complete` transport/search/schema paths into one of seven kinds.
+ * from the `/v1/complete` transport/search/schema paths into a closed failure kind.
  * The classifier detects by `error.name` (rather than importing the heavy `ai`
  * package) so it matches BOTH real SDK error instances — whose `.name` is set to
  * `AI_APICallError` / `AI_RetryError` / `AI_NoObjectGeneratedError` — and the
@@ -17,6 +17,7 @@ export type FailureKind =
   | 'schema-validation'
   | 'provider-http-status'
   | 'worker-timeout'
+  | 'research-protocol'
   | 'unknown';
 
 function readErrorName(error: unknown): string | undefined {
@@ -54,7 +55,8 @@ function hasNumericHttpStatus(error: unknown): boolean {
  *                                worker's StructuredResponseParseError for malformed JSON)
  *   5. provider-http-status     (UpstreamHttpError, or any error with numeric statusCode/status)
  *   6. worker-timeout           (DOMException named TimeoutError from AbortSignal.timeout)
- *   7. unknown                  (everything else)
+ *   7. research-protocol        (Worker research evidence/state-machine guard)
+ *   8. unknown                  (everything else)
  */
 export function classifyCompletionFailure(error: unknown): FailureKind {
   const name = readErrorName(error);
@@ -76,6 +78,9 @@ export function classifyCompletionFailure(error: unknown): FailureKind {
   }
   if (name === 'TimeoutError') {
     return 'worker-timeout';
+  }
+  if (name === 'ResearchProtocolError') {
+    return 'research-protocol';
   }
   return 'unknown';
 }

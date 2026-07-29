@@ -48,7 +48,7 @@ const SOURCE_FETCH_TIMEOUT_MS = 10_000;
 // DNS_RESOLVE_TIMEOUT_MS), so the batch worst case is roughly this budget plus one more
 // source's chain bound — well within Cloudflare wall-time. Uses Date.now() elapsed —
 // normal Worker runtime, not the workflow sandbox, so wall-clock reads are fine.
-const SOURCE_VERIFY_TOTAL_BUDGET_MS = 25_000;
+export const SOURCE_VERIFY_TOTAL_BUDGET_MS = 25_000;
 
 // The worker enforces its own Cloudflare subrequest budget for a
 // /v1/source/verify batch so a large batch degrades to partial per-source results
@@ -76,9 +76,24 @@ const MIN_SOURCE_SUBREQUEST_COST = DOH_SUBREQUEST_COST + SOURCE_FETCH_SUBREQUEST
 // BEFORE fetching, so we never fetch a URL whose DNS we could not check. A refused
 // resolve must NOT silently become a fail-open (that would drop the SSRF
 // precheck to save budget).
-interface SubrequestBudget {
+export interface SourceSubrequestBudget {
   remaining: number;
   exhausted: boolean;
+}
+
+export function createSourceSubrequestBudget(
+  remaining = SOURCE_VERIFY_SUBREQUEST_BUDGET,
+): SourceSubrequestBudget {
+  return { remaining, exhausted: false };
+}
+
+export function consumeSourceSubrequest(budget: SourceSubrequestBudget): boolean {
+  if (budget.remaining < 1) {
+    budget.exhausted = true;
+    return false;
+  }
+  budget.remaining -= 1;
+  return true;
 }
 
 // AbortSignal.timeout rejects a fetch (or aborts a body-stream read) with a
@@ -192,7 +207,7 @@ async function readResponsePrefix(response: Response, maxBytes: number): Promise
 // only calls it for a real (non-IP-literal) hostname, and the cache collapses repeats,
 // so a cache MISS is exactly the cost-2 case and a cache HIT is exactly cost-0 — no
 // need to re-derive IP-literal-ness here.
-function createRequestHostResolver(budget?: SubrequestBudget): SourceHostResolver {
+export function createRequestHostResolver(budget?: SourceSubrequestBudget): SourceHostResolver {
   const cache = new Map<string, Promise<string[]>>();
   return (hostname: string) => {
     const cached = cache.get(hostname);
@@ -227,7 +242,7 @@ function createRequestHostResolver(budget?: SubrequestBudget): SourceHostResolve
 
 export async function fetchWithManualRedirects(
   rawUrl: string,
-  options?: { resolve?: SourceHostResolver; budget?: SubrequestBudget },
+  options?: { resolve?: SourceHostResolver; budget?: SourceSubrequestBudget },
 ): Promise<
   | { ok: true; response: Response; finalUrl: string }
   | { ok: false; reason: SourceVerifyFailureReason; message: string }
@@ -419,10 +434,111 @@ export async function scrapeReadableSourceUrl(
   };
 }
 
+export interface ResearchInspectionOptions {
+  resolve: SourceHostResolver;
+  budget: SourceSubrequestBudget;
+  deadline: number;
+  maxFetchBytes: number;
+  maxExcerptBytes: number;
+}
+
+export type ResearchInspectionResult =
+  | { ok: true; text: string; title?: string; finalUrl: string; contentType?: string }
+  | { ok: false; reason: SourceVerifyFailureReason; message: string; status?: number };
+
+export function utf8Prefix(text: string, maxBytes: number): string {
+  const encoded = new TextEncoder().encode(text);
+  if (encoded.byteLength <= maxBytes) {
+    return text;
+  }
+
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  let prefixBytes = Math.max(0, maxBytes);
+  while (prefixBytes > 0) {
+    try {
+      return decoder.decode(encoded.subarray(0, prefixBytes));
+    } catch {
+      prefixBytes -= 1;
+    }
+  }
+  return '';
+}
+
+export async function inspectReadableSourceUrl(
+  rawUrl: string,
+  options: ResearchInspectionOptions,
+): Promise<ResearchInspectionResult> {
+  if (Date.now() >= options.deadline) {
+    return { ok: false, reason: 'timeout', message: 'Source inspection budget exceeded.' };
+  }
+  if (classifyUnsafeSourceUrl(rawUrl)) {
+    return { ok: false, reason: 'unsafe-url', message: 'URL is not safe to fetch.' };
+  }
+
+  const fetched = await fetchWithManualRedirects(rawUrl, {
+    resolve: options.resolve,
+    budget: options.budget,
+  });
+  if (!fetched.ok) {
+    return fetched;
+  }
+
+  const { response, finalUrl } = fetched;
+  if (!response.ok) {
+    return {
+      ok: false,
+      reason: failureReasonForStatus(response.status),
+      message: `URL returned HTTP ${response.status}`,
+      status: response.status,
+    };
+  }
+
+  const contentType = contentTypeValue(response);
+  const baseContentType = contentTypeBase(contentType);
+  if (!ACCEPTED_CONTENT_TYPES.has(baseContentType)) {
+    return { ok: false, reason: 'unsupported-content-type', message: 'Source content type is not supported.' };
+  }
+
+  let body: Awaited<ReturnType<typeof readResponseTextWithLimit>>;
+  try {
+    body = await readResponseTextWithLimit(response, options.maxFetchBytes);
+  } catch (error) {
+    if (isFetchTimeoutError(error)) {
+      return { ok: false, reason: 'timeout', message: 'Source fetch timed out.' };
+    }
+    throw error;
+  }
+  if (!body.ok) {
+    return body;
+  }
+
+  const isPlainText = baseContentType === 'text/plain';
+  const readableText = isPlainText
+    ? normalizeReadableWhitespace(body.text)
+    : extractReadableText(body.text);
+  const readableFailure = classifyReadableTextFailure(readableText, body.text);
+  if (readableFailure) {
+    return {
+      ok: false,
+      reason: readableFailure,
+      message: 'Source does not expose enough readable text for inspection.',
+    };
+  }
+
+  const title = isPlainText ? null : extractTitle(body.text);
+  return {
+    ok: true,
+    text: utf8Prefix(readableText, options.maxExcerptBytes),
+    ...(title ? { title } : {}),
+    finalUrl,
+    ...(contentType ? { contentType } : {}),
+  };
+}
+
 async function verifyOneSourceUnsafe(
   source: SourceVerifyRequest['sources'][number],
   resolve: SourceHostResolver,
-  budget: SubrequestBudget,
+  budget: SourceSubrequestBudget,
 ): Promise<SourceVerifyResult> {
   if (classifyUnsafeSourceUrl(source.url)) {
     return failure(source, 'unsafe-url', 'URL is not safe to fetch.');
@@ -484,7 +600,7 @@ async function verifyOneSourceUnsafe(
 async function verifyOneSource(
   source: SourceVerifyRequest['sources'][number],
   resolve: SourceHostResolver,
-  budget: SubrequestBudget,
+  budget: SourceSubrequestBudget,
 ): Promise<SourceVerifyResult> {
   try {
     return await verifyOneSourceUnsafe(source, resolve, budget);
@@ -504,7 +620,7 @@ export async function verifySourceUrls(request: SourceVerifyRequest): Promise<So
   // sources cost a single DoH resolution. One mutable subrequest budget is threaded
   // into every source's fetch chain so the batch cannot overrun Cloudflare's
   // per-invocation subrequest cap.
-  const budget: SubrequestBudget = { remaining: SOURCE_VERIFY_SUBREQUEST_BUDGET, exhausted: false };
+  const budget = createSourceSubrequestBudget();
   const resolve = createRequestHostResolver(budget);
 
   for (const source of request.sources) {

@@ -310,6 +310,10 @@ export function logCompletionError(options: {
   const summary = summarizeCompletionError(options.error);
   const stage = inferStage(options.payload) ?? 'unknown';
   const operation = options.operation;
+  const schemaFailureCategory = summary.failureKind === 'schema-validation'
+    || summary.failureKind === 'sdk-no-object-generated'
+    ? summary.failureKind
+    : undefined;
   console.error({
     event: 'completion_error',
     stage,
@@ -317,12 +321,19 @@ export function logCompletionError(options: {
     modelId: options.payload.modelId,
     authType: options.authType,
     requestId: options.requestId,
-    structured: Boolean(options.payload.structured),
+    structured: Boolean(options.payload.structured || options.payload.structuredOutput),
+    ...((options.payload.structured || options.payload.structuredOutput)
+      ? {
+          structuredOutputKind: options.payload.structuredOutput?.kind ?? 'course',
+          structuredOutputVersion: options.payload.structuredOutput?.version ?? 1,
+        }
+      : {}),
     stream: Boolean(options.payload.stream),
     toolsRequested: options.payload.request.tools ?? [],
     maxTokens: options.payload.request.maxTokens,
     bodyChars: options.bodyChars,
     durationMs: options.durationMs,
+    schemaFailureCategory,
     ...(operation
       ? {
           generationId: operation.generationId,
@@ -347,6 +358,10 @@ export function logCompletionError(options: {
       stage,
       providerId: options.payload.providerId,
       modelId: options.payload.modelId,
+      structuredOutputKind: options.payload.structuredOutput?.kind
+        ?? (options.payload.structured ? 'course' : undefined),
+      structuredOutputVersion: options.payload.structuredOutput?.version
+        ?? (options.payload.structured ? 1 : undefined),
       ...(operation ? { operation } : {}),
     },
   });

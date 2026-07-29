@@ -102,6 +102,14 @@ describe('parseSentryDsn', () => {
 });
 
 describe('buildCompletionErrorEvent', () => {
+  it('tags schema failures with their privacy-safe category', () => {
+    const event = buildCompletionErrorEvent({
+      ...SUMMARY,
+      failureKind: 'schema-validation',
+    }, META);
+    expect(event.tags.schema_failure_category).toBe('schema-validation');
+  });
+
   it('tags the event with request/failure context and carries the bounded summary', () => {
     const event = buildCompletionErrorEvent(SUMMARY, META);
 
@@ -378,6 +386,8 @@ describe('operation-aware completion error telemetry', () => {
         'request_id',
         'source',
         'stage',
+        'structured_output_kind',
+        'structured_output_version',
         'upstream_status',
       ].sort(),
     );

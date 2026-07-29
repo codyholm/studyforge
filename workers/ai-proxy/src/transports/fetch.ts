@@ -1,4 +1,5 @@
 import type { ZodSchema } from 'zod';
+import type { StructuredOutputContract } from '../../../../data/schema/structured-output-contract.js';
 import { UpstreamHttpError } from './errors.js';
 import type {
   Transport,
@@ -145,6 +146,7 @@ export class FetchTransport implements Transport {
   async generateStructured<T>(
     request: TransportRequest,
     _schema: ZodSchema<T>,
+    _contract?: StructuredOutputContract,
   ): Promise<TransportResult> {
     // FetchTransport doesn't have SDK-level structured generation.
     // Fall back to complete() with json response format — the client-side

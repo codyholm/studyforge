@@ -11,6 +11,7 @@ import { createGoogleGenerativeAI } from '@ai-sdk/google';
 import { createOpenAI } from '@ai-sdk/openai';
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import type { ZodSchema } from 'zod';
+import type { StructuredOutputContract } from '../../../../data/schema/structured-output-contract.js';
 import { parseLlmJsonObject } from '../llm-json.js';
 import { AI_BUDGETS } from '../budgets.js';
 import {
@@ -25,12 +26,15 @@ import type {
 } from '../search/types.js';
 import { WebSearchError } from '../search/types.js';
 import type {
+  ResearchAgentOptions,
+  ResearchAgentResult,
   Transport,
   TransportRequest,
   TransportResult,
   StreamChunk,
   TransportSearchMetadata,
 } from './types.js';
+import { runResearchAgent } from '../research-agent.js';
 
 const AI_SDK_MAX_RETRIES = 0;
 const AI_SDK_CALL_TIMEOUT_MS = AI_BUDGETS.requestTimeoutMs;
@@ -451,6 +455,18 @@ export class VercelAITransport implements Transport {
     this.syntheticSearch = options.syntheticSearch ?? new SyntheticSearchAdapter();
   }
 
+  async runResearch(
+    request: TransportRequest,
+    options: ResearchAgentOptions,
+  ): Promise<ResearchAgentResult> {
+    return runResearchAgent(request, {
+      ...options,
+      model: getModel(request.providerId, request.apiKey, request.modelId, request.baseURL),
+      search: this.syntheticSearch,
+      providerOptions: compatStructuredOutputProviderOptions(request.providerId),
+    });
+  }
+
   async complete(request: TransportRequest): Promise<TransportResult> {
     const wantsWebSearch = request.tools?.includes('web_search') ?? false;
     const model = getModel(request.providerId, request.apiKey, request.modelId, request.baseURL);
@@ -521,15 +537,18 @@ export class VercelAITransport implements Transport {
   async generateStructured<T>(
     request: TransportRequest,
     schema: ZodSchema<T>,
+    contract?: StructuredOutputContract,
   ): Promise<TransportResult> {
     // Web search tools are incompatible with generateObject(). Structured
     // output is used for generation, not research, so no tools here.
     const model = getModel(request.providerId, request.apiKey, request.modelId, request.baseURL);
-    const messages = appendToLastUserMessage(
-      buildMessages(request),
-      STRUCTURED_SIZE_BUDGET,
-      '\n',
-    );
+    const messages = contract?.kind === 'course'
+      ? appendToLastUserMessage(
+          buildMessages(request),
+          STRUCTURED_SIZE_BUDGET,
+          '\n',
+        )
+      : buildMessages(request);
 
     // One provider-agnostic generateObject() path for every provider. Native
     // SDKs (anthropic/google/openai) emit their own strict-by-default

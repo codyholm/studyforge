@@ -10,6 +10,7 @@ import type {
   SealGenerationManifestInput,
   SealGenerationManifestResult,
 } from './device-guard-do.js';
+import type { StructuredOutputContract } from '../../../data/schema/structured-output-contract.js';
 
 export type AuthType = 'free' | 'credits' | 'byok';
 
@@ -102,7 +103,12 @@ export type GenerationOperationContext =
   | PlanningGenerationOperationContext
   | MilestoneGenerationOperationContext;
 
-export type KnownStage = 'research' | 'analysis' | 'generation' | 'quizGeneration';
+export type KnownStage =
+  | 'research'
+  | 'analysis'
+  | 'generation'
+  | 'quizGeneration'
+  | 'diagnostic';
 
 // Compile-time-bound to KnownStage: this Record type has exactly KnownStage's
 // members as keys, so adding/removing a stage from KnownStage without updating
@@ -114,6 +120,7 @@ const STAGE_MEMBERSHIP: Record<KnownStage, true> = {
   analysis: true,
   generation: true,
   quizGeneration: true,
+  diagnostic: true,
 };
 
 export const KNOWN_STAGES = Object.keys(STAGE_MEMBERSHIP) as KnownStage[];
@@ -136,6 +143,7 @@ export interface ProxyCompletionRequest {
   };
   stream?: boolean;
   structured?: boolean;
+  structuredOutput?: StructuredOutputContract;
   operation?: GenerationOperationContext;
 }
 
@@ -147,6 +155,8 @@ export interface ProxyCompletionResponse {
   };
   finishReason?: string;
   sources?: Array<{ url: string; title?: string }>;
+  stepCount?: number;
+  toolCallCount?: number;
 }
 
 export type SourceOrigin = 'user' | 'research';
