@@ -1258,6 +1258,27 @@ describe('handleProxyRequest', () => {
         });
       });
 
+      it('keeps bounded research on its tool-capable transport under the fetch override', async () => {
+        const researchSpy = vi.spyOn(VercelAITransport.prototype, 'runResearch');
+        const fetchSpy = vi.spyOn(FetchTransport.prototype, 'generateStructured');
+        const response = await handleProxyRequest(createRequest({
+          body: {
+            stage: 'research',
+            providerId: 'synthetic',
+            modelId: 'nemotron',
+            structuredOutput: { kind: 'research-report-draft', version: 1 },
+            request: { messages: [{ role: 'user', content: 'topic' }] },
+          },
+        }), {
+          ...defaultEnv,
+          TRANSPORT_OVERRIDE: 'fetch',
+        });
+
+        expect(response.status).toBe(200);
+        expect(researchSpy).toHaveBeenCalledTimes(1);
+        expect(fetchSpy).not.toHaveBeenCalled();
+      });
+
       it('resolves a valid stage-compatible descriptor before provider dispatch', async () => {
         const structuredSpy = vi.spyOn(VercelAITransport.prototype, 'generateStructured');
         const req = createRequest({

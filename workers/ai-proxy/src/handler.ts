@@ -326,8 +326,14 @@ function hasOversizedSourceVerifyField(value: unknown): boolean {
   });
 }
 
-function selectTransport(env: ProxyEnv): Transport {
-  if (env.TRANSPORT_OVERRIDE === 'fetch') {
+function selectTransport(
+  env: ProxyEnv,
+  structuredContract?: StructuredOutputContract,
+): Transport {
+  if (
+    env.TRANSPORT_OVERRIDE === 'fetch'
+    && structuredContract?.kind !== 'research-report-draft'
+  ) {
     return fetchFallback;
   }
   return vercelAI;
@@ -1281,7 +1287,12 @@ export async function handleProxyRequest(
   try {
     // beginRequest ran before routing — a routing failure is handled
     // above via the 'not-attempted' finalize and never reaches this point.
-    const transport = selectTransport(env);
+    const structuredContract = payload.structuredOutput
+      ?? (payload.structured ? { kind: 'course', version: 1 } as const : undefined);
+    // The raw-fetch fallback has no bounded search/inspection tool loop.
+    // Research therefore stays on the Vercel AI transport even when ordinary
+    // completions are forced through TRANSPORT_OVERRIDE=fetch.
+    const transport = selectTransport(env, structuredContract);
     const transportReq = toTransportRequest(payload, providerRoute);
 
     let responsePayload: ProxyCompletionResponse;
@@ -1290,8 +1301,6 @@ export async function handleProxyRequest(
       'usage' | 'finishReason' | 'sources' | 'search' | 'research' | 'stepCount' | 'toolCallCount'
     >;
 
-    const structuredContract = payload.structuredOutput
-      ?? (payload.structured ? { kind: 'course', version: 1 } as const : undefined);
     if (structuredContract?.kind === 'research-report-draft') {
       if (!transport.runResearch) {
         throw new Error('Selected transport does not support research operations.');
