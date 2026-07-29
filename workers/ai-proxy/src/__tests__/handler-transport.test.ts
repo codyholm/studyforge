@@ -769,6 +769,7 @@ describe('handleProxyRequest', () => {
       expect(structuredSpy).toHaveBeenCalledWith(
         expectedTransportRequest,
         expect.anything(),
+        { kind: 'course', version: 1 },
       );
     });
 
