@@ -1260,7 +1260,7 @@ describe('handleProxyRequest', () => {
 
       it('keeps bounded research on its tool-capable transport under the fetch override', async () => {
         const researchSpy = vi.spyOn(VercelAITransport.prototype, 'runResearch');
-        const fetchSpy = vi.spyOn(FetchTransport.prototype, 'generateStructured');
+        const fetchSpy = vi.spyOn(FetchTransport.prototype, 'complete');
         const response = await handleProxyRequest(createRequest({
           body: {
             stage: 'research',
