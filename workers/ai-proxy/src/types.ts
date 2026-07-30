@@ -11,6 +11,7 @@ import type {
   SealGenerationManifestResult,
 } from './device-guard-do.js';
 import type { StructuredOutputContract } from '../../../data/schema/structured-output-contract.js';
+import type { PreparedSourceSnapshot } from './source-readability.js';
 
 export type AuthType = 'free' | 'credits' | 'byok';
 
@@ -232,6 +233,7 @@ export interface SourceVerifySuccessResult {
   sourceId: string;
   ok: true;
   verified: SourceVerifiedMetadata;
+  prepared?: PreparedSourceSnapshot;
 }
 
 export interface SourceVerifyFailureResult {

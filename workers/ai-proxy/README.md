@@ -77,8 +77,12 @@ keys; they use the client-supplied `X-BYOK-Key` verbatim instead.
 - `AI_DEBUG_LOG_QUEUE` is configured in `wrangler.toml`, not as a secret. Every
   non-streaming completion carrying `X-Request-ID` queues the complete semantic
   request plus its success response or failure object after exact configured
-  credentials and authentication headers are removed. Documents are split into
-  48 KiB UTF-8 chunks. The same Worker consumes one queue message per invocation
+  credentials and authentication headers are removed. Research-v2 success
+  outcomes are the exception: their capture contains only counts, verification
+  status/content type/preview length, snapshot digest/lengths/truncation state,
+  and transport usage metadata. Prepared source text, source/report prose, URLs,
+  titles, and raw tool evidence are excluded. Documents are split into 48 KiB
+  UTF-8 chunks. The same Worker consumes one queue message per invocation
   and writes an `ai_debug_capture` object to Workers Logs; the separate consumer
   invocation keeps large captures from sharing the original request's 256 KiB
   aggregate log cap. Reconstruct a document by filtering on `requestId` and

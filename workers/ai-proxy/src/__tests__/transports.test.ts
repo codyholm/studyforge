@@ -682,6 +682,56 @@ describe('VercelAITransport', () => {
       expect(anthropicCallArgs.providerOptions).toBeUndefined();
     });
 
+    it('adds low reasoning only to built-in Synthetic analysis v2', async () => {
+      const { generateObject } = await import('ai');
+      const { z } = await import('zod');
+      const schema = z.object({ title: z.string() });
+
+      await transport.generateStructured!(
+        createRequest({
+          providerId: 'synthetic',
+          modelId: 'hf:zai-org/GLM-5.2',
+          builtInProvider: true,
+        }),
+        schema,
+        { kind: 'analysis-plan-draft', version: 2 },
+      );
+      expect(generateObject).toHaveBeenLastCalledWith(expect.objectContaining({
+        providerOptions: {
+          synthetic: {
+            strictJsonSchema: true,
+            reasoningEffort: 'low',
+          },
+        },
+      }));
+
+      await transport.generateStructured!(
+        createRequest({
+          providerId: 'synthetic',
+          modelId: 'hf:zai-org/GLM-5.2',
+          builtInProvider: false,
+        }),
+        schema,
+        { kind: 'analysis-plan-draft', version: 2 },
+      );
+      expect(generateObject).toHaveBeenLastCalledWith(expect.objectContaining({
+        providerOptions: { synthetic: { strictJsonSchema: true } },
+      }));
+
+      await transport.generateStructured!(
+        createRequest({
+          providerId: 'synthetic',
+          modelId: 'hf:zai-org/GLM-5.2',
+          builtInProvider: true,
+        }),
+        schema,
+        { kind: 'analysis-plan-draft', version: 1 },
+      );
+      expect(generateObject).toHaveBeenLastCalledWith(expect.objectContaining({
+        providerOptions: { synthetic: { strictJsonSchema: true } },
+      }));
+    });
+
     it('appends the full-course size budget only for the retained course contract', async () => {
       const { generateObject } = await import('ai');
       const { z } = await import('zod');

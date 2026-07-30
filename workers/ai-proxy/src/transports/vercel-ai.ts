@@ -65,7 +65,11 @@ const NATIVE_SDK_PROVIDERS = new Set(['anthropic', 'google', 'openai']);
 
 function compatStructuredOutputProviderOptions(
   providerId: string,
-): Record<string, { strictJsonSchema: boolean }> | undefined {
+  options?: {
+    contract?: StructuredOutputContract;
+    builtInProvider?: boolean;
+  },
+): Record<string, { strictJsonSchema: boolean; reasoningEffort?: 'low' }> | undefined {
   if (NATIVE_SDK_PROVIDERS.has(providerId)) {
     return undefined;
   }
@@ -81,7 +85,15 @@ function compatStructuredOutputProviderOptions(
   // cannot tolerate those — but we never hit OpenAI on this code path, only
   // Synthetic.)
   return {
-    [providerId]: { strictJsonSchema: true },
+    [providerId]: {
+      strictJsonSchema: true,
+      ...(providerId === 'synthetic'
+        && options?.builtInProvider
+        && options.contract?.kind === 'analysis-plan-draft'
+        && options.contract.version === 2
+        ? { reasoningEffort: 'low' as const }
+        : {}),
+    },
   };
 }
 
@@ -463,7 +475,10 @@ export class VercelAITransport implements Transport {
       ...options,
       model: getModel(request.providerId, request.apiKey, request.modelId, request.baseURL),
       search: this.syntheticSearch,
-      providerOptions: compatStructuredOutputProviderOptions(request.providerId),
+      providerOptions: compatStructuredOutputProviderOptions(request.providerId, {
+        contract: options.contract,
+        builtInProvider: request.builtInProvider,
+      }),
     });
   }
 
@@ -576,7 +591,10 @@ export class VercelAITransport implements Transport {
       temperature: request.temperature,
       maxRetries: AI_SDK_MAX_RETRIES,
       timeout: { totalMs: AI_SDK_CALL_TIMEOUT_MS },
-      providerOptions: compatStructuredOutputProviderOptions(request.providerId),
+      providerOptions: compatStructuredOutputProviderOptions(request.providerId, {
+        contract,
+        builtInProvider: request.builtInProvider,
+      }),
       experimental_repairText: async ({ text }) => {
         const repaired = parseLlmJsonObject(text);
         return repaired.ok ? JSON.stringify(repaired.value) : null;

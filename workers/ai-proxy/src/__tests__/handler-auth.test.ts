@@ -575,7 +575,29 @@ describe('handleProxyRequest', () => {
 
       expect(withKey.status).toBe(200);
       expect(withKey.status).toBe(withoutKey.status);
-      expect(withKeyBody).toEqual(withoutKeyBody);
+      expect(withKeyBody).toEqual(expect.objectContaining({
+        results: [expect.objectContaining({
+          ok: true,
+          prepared: expect.objectContaining({
+            fetchedAt: expect.any(String),
+          }),
+        })],
+      }));
+      expect(withoutKeyBody).toEqual(expect.objectContaining({
+        results: [expect.objectContaining({
+          ok: true,
+          prepared: expect.objectContaining({
+            fetchedAt: expect.any(String),
+          }),
+        })],
+      }));
+      expect(JSON.stringify(withKeyBody).replace(
+        /"fetchedAt":"[^"]+"/,
+        '"fetchedAt":"<timestamp>"',
+      )).toBe(JSON.stringify(withoutKeyBody).replace(
+        /"fetchedAt":"[^"]+"/,
+        '"fetchedAt":"<timestamp>"',
+      ));
     });
   });
 });

@@ -32,6 +32,57 @@ function searchAdapter(results: Array<{ url: string; title?: string; text?: stri
 }
 
 describe('research operation state', () => {
+  it('returns the authoritative prepared snapshot only for research v2', async () => {
+    const preparedText = 'Evidence '.repeat(100);
+    const prepared = {
+      text: preparedText,
+      contentDigest: `sha256:${'c'.repeat(64)}` as const,
+      originalTextCodeUnits: preparedText.length,
+      preparedTextCodeUnits: preparedText.length,
+      fetchedAt: '2026-07-30T00:00:00.000Z',
+      truncated: false,
+    };
+    const state = createResearchOperationState({
+      search: searchAdapter([{ url: 'https://example.com/article', title: 'Article' }]),
+      searchApiKey: 'internal-key',
+      searchBaseURL: 'https://api.synthetic.new/openai/v1',
+      contractVersion: 2,
+      inspect: vi.fn().mockResolvedValue({
+        ok: true,
+        text: preparedText.slice(0, 128),
+        finalUrl: 'https://example.com/final',
+        title: 'Fetched Article',
+        contentType: 'text/html',
+        prepared,
+      }),
+    });
+
+    await state.searchWeb('topic');
+    const toolResult = await state.inspectSources(['c001']);
+    const report = state.compileReport({
+      overview: 'Overview',
+      themes: [],
+      candidates: [{
+        candidateId: 'c001',
+        summary: 'Summary',
+        usefulFor: ['Study'],
+        relevance: 'Relevant',
+        sourceType: 'article',
+      }],
+    });
+
+    expect(toolResult.results[0]).not.toHaveProperty('prepared');
+    expect(report.candidates[0]).toMatchObject({
+      url: 'https://example.com/article',
+      verification: {
+        status: 'verified',
+        finalUrl: 'https://example.com/final',
+        fetchedTitle: 'Fetched Article',
+      },
+      prepared,
+    });
+  });
+
   it('caches normalized queries and canonical candidates in first-seen order', async () => {
     const search = searchAdapter([
       { url: 'HTTPS://Example.com:443/guide?q=1#first', title: 'First' },
