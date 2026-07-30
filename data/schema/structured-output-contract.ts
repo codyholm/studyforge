@@ -11,10 +11,12 @@ const KnownSectionTypeSchema = z.enum([
   'comparison',
 ]);
 
-export const StructuredOutputContractSchema = z.discriminatedUnion('kind', [
+export const StructuredOutputContractSchema = z.union([
   z.object({ kind: z.literal('course'), version: z.literal(1) }).strict(),
   z.object({ kind: z.literal('research-report-draft'), version: z.literal(1) }).strict(),
+  z.object({ kind: z.literal('research-report-draft'), version: z.literal(2) }).strict(),
   z.object({ kind: z.literal('analysis-plan-draft'), version: z.literal(1) }).strict(),
+  z.object({ kind: z.literal('analysis-plan-draft'), version: z.literal(2) }).strict(),
   z.object({
     kind: z.literal('generation-section-draft'),
     version: z.literal(2),

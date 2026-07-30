@@ -382,6 +382,36 @@ describe('handleProxyRequest', () => {
       expect((body.results[0].verified as Record<string, unknown>).textPreviewChars).toBeGreaterThanOrEqual(500);
     });
 
+    it('prepares useful content that begins beyond the former 64 KiB prefix', async () => {
+      const useful = readableWords(100);
+      vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+        new Response(
+          `<html><title>Late Article</title><body><nav>${'x'.repeat(70 * 1024)}</nav><p>${useful}</p></body></html>`,
+          {
+            status: 200,
+            headers: { 'content-type': 'text/html' },
+          },
+        ),
+      );
+
+      const res = await handleProxyRequest(
+        createSourceVerifyRequest(),
+        { ...defaultEnv, APP_SECRET: 'secret123' },
+      );
+      const body = await res.json() as {
+        results: Array<{
+          ok: boolean;
+          prepared?: { text: string; preparedTextCodeUnits: number };
+        }>;
+      };
+
+      expect(res.status).toBe(200);
+      expect(body.results[0].ok).toBe(true);
+      expect(body.results[0].prepared?.text).toContain('word-99');
+      expect(body.results[0].prepared?.preparedTextCodeUnits)
+        .toBe(body.results[0].prepared?.text.length);
+    });
+
     it('rejects a private unsafe URL without calling fetch', async () => {
       const fetchSpy = vi.spyOn(globalThis, 'fetch');
 
@@ -818,7 +848,7 @@ describe('handleProxyRequest', () => {
       });
     });
 
-    it('verifies a readable prefix even when the response declares a large size', async () => {
+    it('rejects a response that declares more than the full preparation limit', async () => {
       const readable = readableWords(90);
       vi.spyOn(globalThis, 'fetch').mockResolvedValue(
         new Response(`<html><title>Large Header</title><body>${readable}</body></html>`, {
@@ -839,11 +869,9 @@ describe('handleProxyRequest', () => {
       expect(res.status).toBe(200);
       expect(body.results[0]).toMatchObject({
         sourceId: 'source-1',
-        ok: true,
-        verified: {
-          status: 'verified',
-          finalUrl: 'https://example.com/article',
-          fetchedTitle: 'Large Header',
+        ok: false,
+        failure: {
+          reason: 'too-large',
         },
       });
     });

@@ -1632,6 +1632,120 @@ describe('handleProxyRequest', () => {
         expect(serialized).not.toContain('admin-secret');
       });
 
+      it('redacts research-v2 prepared bodies and raw tool evidence from successful captures', async () => {
+        const capture = debugCaptureRuntime();
+        const sourceBodySentinel = 'PRIVATE-PREPARED-SOURCE-BODY-DO-NOT-CAPTURE';
+        const digest = `sha256:${'a'.repeat(64)}`;
+        const report = {
+          overview: 'Safe overview',
+          themes: [],
+          candidates: [{
+            id: 'candidate-1',
+            url: 'https://example.com/original',
+            title: 'Public reference',
+            domain: 'example.com',
+            summary: 'Safe summary',
+            usefulFor: ['Reference'],
+            relevance: 'Relevant',
+            sourceType: 'reference',
+            verification: {
+              status: 'verified',
+              finalUrl: 'https://example.com/final',
+              contentType: 'text/html',
+              textPreviewChars: sourceBodySentinel.length,
+            },
+            prepared: {
+              text: sourceBodySentinel,
+              contentDigest: digest,
+              originalTextCodeUnits: sourceBodySentinel.length,
+              preparedTextCodeUnits: sourceBodySentinel.length,
+              fetchedAt: '2026-07-30T00:00:00.000Z',
+              truncated: false,
+            },
+          }],
+          diagnostics: {
+            searchQueryCount: 1,
+            searchResultCount: 1,
+            inspectedSuccessCount: 1,
+            inspectedFailureCount: 0,
+            evidenceBytes: sourceBodySentinel.length,
+            parsedResearchCandidateCount: 1,
+            mergedResearchCandidateCount: 1,
+          },
+        };
+        vi.spyOn(VercelAITransport.prototype, 'runResearch').mockResolvedValueOnce({
+          content: JSON.stringify(report),
+          usage: { inputTokens: 30, outputTokens: 10 },
+          finishReason: 'stop',
+          stepCount: 2,
+          toolCallCount: 1,
+          research: {
+            searchQueryCount: 1,
+            searchResultCount: 1,
+            inspectedSuccessCount: 1,
+            inspectedFailureCount: 0,
+            evidenceBytes: sourceBodySentinel.length,
+          },
+          raw: {
+            steps: [{ toolResult: sourceBodySentinel }],
+          },
+        });
+        const req = createRequest({
+          headers: { 'X-Request-ID': requestId },
+          body: {
+            stage: 'research',
+            providerId: 'synthetic',
+            modelId: 'nemotron',
+            structuredOutput: { kind: 'research-report-draft', version: 2 },
+            request: {
+              messages: [{ role: 'user', content: 'Public research topic' }],
+            },
+          },
+        });
+
+        const res = await handleProxyRequest(req, {
+          ...defaultEnv,
+          ...capture.env,
+        }, capture.ctx);
+        await capture.settle();
+
+        expect(res.status).toBe(200);
+        const productPayload = await res.json() as { content: string };
+        expect(productPayload.content).toContain(sourceBodySentinel);
+
+        const outcome = debugCaptureDocument(capture.messages, 'outcome') as {
+          response: {
+            clientPayload: { content: string };
+            transportMetadata: Record<string, unknown>;
+          };
+        };
+        const capturedReport = JSON.parse(outcome.response.clientPayload.content) as {
+          redacted: string;
+          candidates: Array<{ prepared: Record<string, unknown> }>;
+        };
+        expect(capturedReport.redacted).toBe('research-v2-response');
+        expect(capturedReport.candidates[0].prepared).toMatchObject({
+          contentDigest: digest,
+          originalTextCodeUnits: sourceBodySentinel.length,
+          preparedTextCodeUnits: sourceBodySentinel.length,
+          truncated: false,
+        });
+        expect(capturedReport.candidates[0].prepared).not.toHaveProperty('text');
+        expect(outcome.response.clientPayload.content).not.toContain('Safe overview');
+        expect(outcome.response.clientPayload.content).not.toContain('Public reference');
+        expect(outcome.response.clientPayload.content).not.toContain('https://example.com');
+        expect(outcome.response.transportMetadata).toMatchObject({
+          research: {
+            inspectedSuccessCount: 1,
+            evidenceBytes: sourceBodySentinel.length,
+          },
+          stepCount: 2,
+          toolCallCount: 1,
+        });
+        expect(outcome.response.transportMetadata).not.toHaveProperty('raw');
+        expect(JSON.stringify(capture.messages)).not.toContain(sourceBodySentinel);
+      });
+
       it('logs exact rejected NoObjectGeneratedError text beside the correlated completion error', async () => {
         const capture = debugCaptureRuntime();
         const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});

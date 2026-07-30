@@ -31,6 +31,7 @@ export interface ResearchAgentOptions {
   internalSearchKey: string;
   internalSearchBaseURL: string;
   timeoutMs: number;
+  contract?: Extract<StructuredOutputContract, { kind: 'research-report-draft' }>;
 }
 
 export interface TransportRequest {
@@ -44,6 +45,7 @@ export interface TransportRequest {
   temperature?: number;
   responseFormat?: 'text' | 'json';
   tools?: string[];
+  builtInProvider?: boolean;
 }
 
 export interface TransportResult {

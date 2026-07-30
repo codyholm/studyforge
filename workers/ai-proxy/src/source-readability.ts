@@ -6,17 +6,29 @@ type ExtractReadableText = typeof import('../../../lib/ai/source-readability.js'
 type ExtractTitle = typeof import('../../../lib/ai/source-readability.js').extractTitle;
 type NormalizeReadableWhitespace =
   typeof import('../../../lib/ai/source-readability.js').normalizeReadableWhitespace;
+type NormalizePreparedText =
+  typeof import('../../../lib/ai/source-readability.js').normalizePreparedText;
+type TruncatePreparedText =
+  typeof import('../../../lib/ai/source-readability.js').truncatePreparedText;
+export type PreparedSourceSnapshot =
+  import('../../../lib/ai/source-readability.js').PreparedSourceSnapshot;
 
 type SharedReadabilityModule = {
   classifyReadableTextFailure?: ClassifyReadableTextFailure;
   extractReadableText?: ExtractReadableText;
   extractTitle?: ExtractTitle;
   normalizeReadableWhitespace?: NormalizeReadableWhitespace;
+  normalizePreparedText?: NormalizePreparedText;
+  truncatePreparedText?: TruncatePreparedText;
+  PREPARED_SOURCE_MAX_CODE_UNITS?: number;
   default?: {
     classifyReadableTextFailure?: ClassifyReadableTextFailure;
     extractReadableText?: ExtractReadableText;
     extractTitle?: ExtractTitle;
     normalizeReadableWhitespace?: NormalizeReadableWhitespace;
+    normalizePreparedText?: NormalizePreparedText;
+    truncatePreparedText?: TruncatePreparedText;
+    PREPARED_SOURCE_MAX_CODE_UNITS?: number;
   };
 };
 
@@ -34,12 +46,24 @@ const resolvedExtractTitle =
 const resolvedNormalizeReadableWhitespace =
   sharedReadabilityModule.normalizeReadableWhitespace ??
   sharedReadabilityModule.default?.normalizeReadableWhitespace;
+const resolvedNormalizePreparedText =
+  sharedReadabilityModule.normalizePreparedText ??
+  sharedReadabilityModule.default?.normalizePreparedText;
+const resolvedTruncatePreparedText =
+  sharedReadabilityModule.truncatePreparedText ??
+  sharedReadabilityModule.default?.truncatePreparedText;
+const resolvedPreparedSourceMaxCodeUnits =
+  sharedReadabilityModule.PREPARED_SOURCE_MAX_CODE_UNITS ??
+  sharedReadabilityModule.default?.PREPARED_SOURCE_MAX_CODE_UNITS;
 
 if (
   !resolvedClassifyReadableTextFailure ||
   !resolvedExtractReadableText ||
   !resolvedExtractTitle ||
-  !resolvedNormalizeReadableWhitespace
+  !resolvedNormalizeReadableWhitespace ||
+  !resolvedNormalizePreparedText ||
+  !resolvedTruncatePreparedText ||
+  resolvedPreparedSourceMaxCodeUnits === undefined
 ) {
   throw new Error('Unable to load shared source-readability helpers.');
 }
@@ -48,3 +72,6 @@ export const classifyReadableTextFailure = resolvedClassifyReadableTextFailure;
 export const extractReadableText = resolvedExtractReadableText;
 export const extractTitle = resolvedExtractTitle;
 export const normalizeReadableWhitespace = resolvedNormalizeReadableWhitespace;
+export const normalizePreparedText = resolvedNormalizePreparedText;
+export const truncatePreparedText = resolvedTruncatePreparedText;
+export const PREPARED_SOURCE_MAX_CODE_UNITS = resolvedPreparedSourceMaxCodeUnits;

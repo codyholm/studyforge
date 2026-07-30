@@ -154,6 +154,9 @@ export function logSourceVerifyUsage(options: {
 }) {
   const verifiedCount = options.response.results.filter((result) => result.ok).length;
   const failedCount = options.response.results.length - verifiedCount;
+  const preparedResults = options.response.results.filter(
+    (result) => result.ok && result.prepared,
+  );
 
   console.log({
     event: 'source_verify_usage',
@@ -164,6 +167,14 @@ export function logSourceVerifyUsage(options: {
     ...sourceOriginCounts(options.request.sources),
     verifiedCount,
     failedCount,
+    preparedSourceCount: preparedResults.length,
+    preparedTextCodeUnits: preparedResults.reduce(
+      (count, result) => count + (result.ok ? result.prepared?.preparedTextCodeUnits ?? 0 : 0),
+      0,
+    ),
+    preparedTruncatedCount: preparedResults.filter(
+      (result) => result.ok && result.prepared?.truncated,
+    ).length,
     failureReasonCounts: sourceVerifyFailureReasonCounts(options.response.results),
     durationMs: options.durationMs,
   });

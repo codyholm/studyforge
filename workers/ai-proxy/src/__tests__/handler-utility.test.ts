@@ -676,7 +676,7 @@ describe('handleProxyRequest', () => {
 
       expect(res.status).toBe(502);
       await expect(res.json()).resolves.toMatchObject({
-        error: 'Source does not expose enough readable text for ingestion.',
+        error: 'Source does not expose enough readable text for inspection.',
       });
       expect(rateLimit.recordUsage).not.toHaveBeenCalled();
     });

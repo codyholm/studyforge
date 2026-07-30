@@ -28,6 +28,7 @@ import type {
   ResearchAgentResult,
   TransportRequest,
 } from './transports/types.js';
+import type { PreparedSourceSnapshot } from './source-readability.js';
 
 const MAX_SUCCESSFUL_SEARCHES = 3;
 const MAX_CANDIDATES = 15;
@@ -112,6 +113,14 @@ export interface MobileResearchReport {
     sourceType: ResearchReportDraft['candidates'][number]['sourceType'];
     relatedUserSourceId?: string;
     relationReason?: string;
+    verification?: {
+      status: 'verified';
+      finalUrl: string;
+      fetchedTitle?: string;
+      contentType?: string;
+      textPreviewChars: number;
+    };
+    prepared?: PreparedSourceSnapshot;
   }>;
   diagnostics: ResearchOperationMetrics & {
     parsedResearchCandidateCount: number;
@@ -125,6 +134,7 @@ interface CreateResearchOperationStateOptions {
   searchBaseURL: string;
   inspect: (url: string, options: ResearchInspectionOptions) => Promise<ResearchInspectionResult>;
   allowedUserSourceIds?: string[];
+  contractVersion?: 1 | 2;
 }
 
 function normalizeQuery(query: string): string {
@@ -338,7 +348,7 @@ export function createResearchOperationState(
         throw new ResearchProtocolError('unknown-user-source', 'Research report referenced an unknown user source ID.');
       }
       const final = canonicalizeUrl(evidence.result.finalUrl);
-      return {
+      const candidate = {
         id: annotation.candidateId,
         url: evidence.candidate.url,
         title: boundedTitle(
@@ -353,6 +363,20 @@ export function createResearchOperationState(
           ? { relatedUserSourceId: annotation.relatedUserSourceId }
           : {}),
         ...(annotation.relationReason ? { relationReason: annotation.relationReason } : {}),
+      };
+      if (options.contractVersion !== 2) {
+        return candidate;
+      }
+      return {
+        ...candidate,
+        verification: {
+          status: 'verified' as const,
+          finalUrl: evidence.result.finalUrl,
+          ...(evidence.result.title ? { fetchedTitle: evidence.result.title } : {}),
+          ...(evidence.result.contentType ? { contentType: evidence.result.contentType } : {}),
+          textPreviewChars: evidence.result.prepared.preparedTextCodeUnits,
+        },
+        prepared: evidence.result.prepared,
       };
     });
     return { overview: draft.overview, themes: draft.themes, candidates, diagnostics };
@@ -414,6 +438,7 @@ export async function runResearchAgent(
     searchBaseURL: options.internalSearchBaseURL,
     inspect: inspectReadableSourceUrl,
     allowedUserSourceIds: extractAllowedUserSourceIds(request.messages),
+    contractVersion: options.contract?.version ?? 1,
   });
   const searchWebInput = z.object({ query: z.string().trim().min(1).max(500) }).strict();
   const inspectSourcesInput = z.object({

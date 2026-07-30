@@ -55,7 +55,9 @@ export function resolveStructuredOutputSchema(
     case 'research-report-draft':
       return researchModule.ResearchReportDraftSchema;
     case 'analysis-plan-draft':
-      return analysisModule.AnalysisPlanDraftSchema;
+      return contract.version === 2
+        ? analysisModule.AnalysisPlanDraftV2Schema
+        : analysisModule.AnalysisPlanDraftV1Schema;
     case 'generation-section-draft':
       return generationModule.getGenerationSectionDraftSchema(contract);
     case 'generation-flashcards-draft':

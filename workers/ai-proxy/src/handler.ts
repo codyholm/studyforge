@@ -27,6 +27,7 @@ import {
   type DebugCaptureMeta,
 } from './debug-capture.js';
 import type {
+  AuthType,
   ExecutionContext,
   ProxyCompletionRequest,
   ProxyCompletionResponse,
@@ -348,6 +349,7 @@ function selectTransport(
 function toTransportRequest(
   payload: ProxyCompletionRequest,
   providerRoute: { providerId: string; baseURL: string; apiKey: string },
+  authType: AuthType,
 ): TransportRequest {
   return {
     providerId: providerRoute.providerId,
@@ -360,6 +362,7 @@ function toTransportRequest(
     temperature: payload.request.temperature,
     responseFormat: payload.request.responseFormat,
     tools: payload.request.tools,
+    ...(authType !== 'byok' ? { builtInProvider: true } : {}),
   };
 }
 
@@ -393,7 +396,18 @@ function transportMetadataForCapture(
     | 'toolCallCount'
     | 'raw'
   >,
+  options?: { researchV2?: boolean },
 ): Record<string, unknown> {
+  if (options?.researchV2) {
+    return {
+      usage: result.usage,
+      finishReason: result.finishReason,
+      search: result.search,
+      research: result.research,
+      stepCount: result.stepCount,
+      toolCallCount: result.toolCallCount,
+    };
+  }
   return {
     usage: result.usage,
     finishReason: result.finishReason,
@@ -404,6 +418,109 @@ function transportMetadataForCapture(
     toolCallCount: result.toolCallCount,
     raw: result.raw,
   };
+}
+
+function captureRecord(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : undefined;
+}
+
+function captureNumber(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+function researchV2ContentForCapture(content: string): string {
+  const report = captureRecord(JSON.parse(content));
+  if (!report) {
+    throw new Error('Research v2 response is not an object.');
+  }
+
+  const candidates = Array.isArray(report.candidates)
+    ? report.candidates.map((candidateValue) => {
+        const candidate = captureRecord(candidateValue);
+        const verification = captureRecord(candidate?.verification);
+        const prepared = captureRecord(candidate?.prepared);
+        return {
+          ...(typeof candidate?.id === 'string' ? { id: candidate.id } : {}),
+          verification: {
+            ...(typeof verification?.status === 'string' ? { status: verification.status } : {}),
+            ...(typeof verification?.contentType === 'string'
+              ? { contentType: verification.contentType }
+              : {}),
+            ...(captureNumber(verification?.textPreviewChars) === undefined
+              ? {}
+              : { textPreviewChars: verification?.textPreviewChars }),
+          },
+          prepared: {
+            ...(typeof prepared?.contentDigest === 'string'
+              ? { contentDigest: prepared.contentDigest }
+              : {}),
+            ...(captureNumber(prepared?.originalTextCodeUnits) === undefined
+              ? {}
+              : { originalTextCodeUnits: prepared?.originalTextCodeUnits }),
+            ...(captureNumber(prepared?.preparedTextCodeUnits) === undefined
+              ? {}
+              : { preparedTextCodeUnits: prepared?.preparedTextCodeUnits }),
+            ...(typeof prepared?.truncated === 'boolean'
+              ? { truncated: prepared.truncated }
+              : {}),
+          },
+        };
+      })
+    : [];
+  const diagnostics = captureRecord(report.diagnostics);
+
+  return JSON.stringify({
+    redacted: 'research-v2-response',
+    overviewChars: typeof report.overview === 'string' ? report.overview.length : 0,
+    themeCount: Array.isArray(report.themes) ? report.themes.length : 0,
+    candidateCount: candidates.length,
+    candidates,
+    diagnostics: {
+      ...(captureNumber(diagnostics?.searchQueryCount) === undefined
+        ? {}
+        : { searchQueryCount: diagnostics?.searchQueryCount }),
+      ...(captureNumber(diagnostics?.searchResultCount) === undefined
+        ? {}
+        : { searchResultCount: diagnostics?.searchResultCount }),
+      ...(captureNumber(diagnostics?.inspectedSuccessCount) === undefined
+        ? {}
+        : { inspectedSuccessCount: diagnostics?.inspectedSuccessCount }),
+      ...(captureNumber(diagnostics?.inspectedFailureCount) === undefined
+        ? {}
+        : { inspectedFailureCount: diagnostics?.inspectedFailureCount }),
+      ...(captureNumber(diagnostics?.evidenceBytes) === undefined
+        ? {}
+        : { evidenceBytes: diagnostics?.evidenceBytes }),
+    },
+  });
+}
+
+function clientPayloadForCapture(
+  responsePayload: ProxyCompletionResponse,
+  structuredContract: StructuredOutputContract | undefined,
+): ProxyCompletionResponse {
+  const isResearchV2 = structuredContract?.kind === 'research-report-draft'
+    && structuredContract.version === 2;
+  if (!isResearchV2) {
+    return responsePayload;
+  }
+
+  try {
+    return {
+      ...responsePayload,
+      content: researchV2ContentForCapture(responsePayload.content),
+    };
+  } catch {
+    return {
+      ...responsePayload,
+      content: JSON.stringify({
+        redacted: 'research-v2-response',
+        originalContentChars: responsePayload.content.length,
+      }),
+    };
+  }
 }
 
 type AttemptOutcome = 'success' | 'failure';
@@ -1303,7 +1420,7 @@ export async function handleProxyRequest(
   // Research therefore stays on the Vercel AI transport even when ordinary
   // completions are forced through TRANSPORT_OVERRIDE=fetch.
   const transport = selectTransport(env, structuredContract);
-  const transportReq = toTransportRequest(payload, providerRoute);
+  const transportReq = toTransportRequest(payload, providerRoute, authType);
   const captureSecrets = debugCaptureSecrets(env, providerRoute.apiKey, byokKey);
   const captureMeta: DebugCaptureMeta | undefined = requestId
     ? {
@@ -1392,6 +1509,7 @@ export async function handleProxyRequest(
         internalSearchKey,
         internalSearchBaseURL: env.SYNTHETIC_BASE_URL ?? 'https://api.synthetic.new/openai/v1',
         timeoutMs: AI_BUDGETS.requestTimeoutMs,
+        contract: structuredContract,
       });
       responseMetadata = result;
       responsePayload = {
@@ -1517,8 +1635,11 @@ export async function handleProxyRequest(
         outcome: 'success',
         durationMs: Date.now() - completionStartedAt,
         response: {
-          clientPayload: responsePayload,
-          transportMetadata: transportMetadataForCapture(responseMetadata),
+          clientPayload: clientPayloadForCapture(responsePayload, structuredContract),
+          transportMetadata: transportMetadataForCapture(responseMetadata, {
+            researchV2: structuredContract?.kind === 'research-report-draft'
+              && structuredContract.version === 2,
+          }),
         },
         secrets: captureSecrets,
         env,
