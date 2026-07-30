@@ -479,5 +479,11 @@ export async function runResearchAgent(
     stepCount: result.steps.length,
     toolCallCount: result.steps.reduce((count, step) => count + step.toolCalls.length, 0),
     research: metrics,
+    raw: {
+      request: result.request,
+      response: result.response,
+      providerMetadata: result.providerMetadata,
+      steps: result.steps,
+    },
   };
 }

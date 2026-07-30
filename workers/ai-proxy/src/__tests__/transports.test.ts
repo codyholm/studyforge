@@ -867,6 +867,7 @@ describe('FetchTransport', () => {
       expect(error.message).toBe('Upstream provider request failed');
       expect(error.status).toBe(500);
       expect(error.provider).toBe('anthropic');
+      expect(error.debugResponseBody).toBe('Internal Server Error');
       // Non-JSON body collapses to the redacted marker — never the raw text.
       expect(error.responseBodySnippet).toBe('[redacted]');
       expect(error.responseBodySnippet).not.toContain('Internal Server Error');
@@ -907,6 +908,7 @@ describe('FetchTransport', () => {
       expect(serialized).not.toContain('private source material');
       expect(error.message).not.toContain(HOSTILE_SECRET);
       expect(error.responseBodySnippet).not.toContain(HOSTILE_SECRET);
+      expect(error.debugResponseBody).toBe(hostileBody);
     });
 
     it('scrubs the request API key from the upstream snippet even inside an allowlisted value', async () => {

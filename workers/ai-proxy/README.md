@@ -23,7 +23,7 @@ single local process, not strongly consistent across isolates.
 
 ```bash
 cp .dev.vars.example .dev.vars   # fill in real values; wrangler dev does not read shell env
-npm run dev:cf                  # or: npm run dev:remote (wrangler dev --remote)
+npm run dev:cf
 ```
 
 For an existing uncommitted environment file, Wrangler 4 also supports
@@ -31,7 +31,9 @@ For an existing uncommitted environment file, Wrangler 4 also supports
 commit that file into the repository.
 
 `npm run dev:cf` runs the real workerd runtime via `wrangler dev`, including
-the SQLite-backed `DeviceGuardDO`. these failures were workerd-only
+the SQLite-backed `DeviceGuardDO` and a local Queue. Queue producers and
+consumers do not support Wrangler's remote-development mode, so this repository
+does not expose a `wrangler dev --remote` script. these failures were workerd-only
 contracts invisible to vitest and the Node shim — a working local `wrangler
 dev` boot is the way to catch that class of bug before it reaches production.
 Honesty line: the Free-plan ~10ms CPU limit is **not** enforced by local
@@ -72,6 +74,21 @@ keys; they use the client-supplied `X-BYOK-Key` verbatim instead.
 - `APP_SECRET` (optional) is compared, timing-safe, against the client's `Authorization: Bearer <value>`. That client value is the **public app identifier** (`EXPO_PUBLIC_PROXY_APP_KEY`, with `EXPO_PUBLIC_PROXY_SECRET` still honored for build back-compat) — it is bundled into the app binary and is therefore client-extractable, **not a real secret boundary**. The check is retained only as a coarse filter against drive-by traffic. If `APP_SECRET` is unset the check is skipped entirely. If you do set `EXPO_PUBLIC_PROXY_APP_KEY` on the client, it must match this Worker's `APP_SECRET` exactly or every request 401s; the safe default is leaving it unset so the client falls back to the existing `EXPO_PUBLIC_PROXY_SECRET`. A real auth mechanism (server-issued token / signed nonce / attestation) would be a separate wire protocol and a separate roadmap item
 - `ADMIN_SECRET` enables the internal `X-Admin-Bypass` debugging path. Matching requests skip proxy rate limiting and receive the upstream provider error message instead of the masked `Proxy request failed` response. The app-side bypass controls are exposed only when `EXPO_PUBLIC_ENABLE_ADMIN_BYPASS=true`; the matching secret is entered at runtime and stored in SecureStore, not bundled into the client build.
 - `SENTRY_DSN` (optional) sends a Sentry event for every failed `/v1/complete`. It should hold the SAME DSN as the mobile app's `EXPO_PUBLIC_SENTRY_DSN` so worker and mobile events land in one project and can be joined by the shared `X-Request-ID` (tagged `request_id`, alongside `failure_kind`, `stage`, `provider_id`, `model_id`, `upstream_host`, `upstream_status`, and `source: worker`; tag values are capped at 64 chars). The event body is an EXPLICIT allowlist of the completion error summary's classification fields (`failureKind`, `errorName`, `statusCode`, `code`, `type`, `isRetryable`, `upstreamUrlHost`) plus the content-redacted `responseBodySnippet` — never prompts, source content, BYOK keys, or device ids. The summary's bounded-but-NOT-content-redacted `errorMessage` is deliberately dropped from the Sentry payload (it can echo upstream body text within its 300-char bound); it still reaches the `completion_error` Workers Log line for operator-only debugging. Delivery is via a hand-rolled envelope POST (no `@sentry/cloudflare`, no `nodejs_compat` flag;. Set it out-of-band with `wrangler secret put SENTRY_DSN`. **When unset, Sentry emission is a silent no-op** — the request path and error response are unchanged, so it is safe to leave off in local dev and any environment without a DSN.
+- `AI_DEBUG_LOG_QUEUE` is configured in `wrangler.toml`, not as a secret. Every
+  non-streaming completion carrying `X-Request-ID` queues the complete semantic
+  request plus its success response or failure object after exact configured
+  credentials and authentication headers are removed. Documents are split into
+  48 KiB UTF-8 chunks. The same Worker consumes one queue message per invocation
+  and writes an `ai_debug_capture` object to Workers Logs; the separate consumer
+  invocation keeps large captures from sharing the original request's 256 KiB
+  aggregate log cap. Reconstruct a document by filtering on `requestId` and
+  `phase`, de-duplicating the queue's possible at-least-once deliveries by
+  `(captureId, chunkIndex)`, grouping by the unique `captureAttemptId`, sorting
+  each phase by `chunkIndex`, and concatenating
+  `payloadJsonChunk`. On the Workers Free plan, Workers Logs retain these events
+  for three days and Queues include 10,000 operations per day. Queue delivery is
+  best-effort and fail-open: a logging outage never changes the client response,
+  request accounting, or generated course.
 - `TRANSPORT_OVERRIDE=fetch` (optional emergency fallback) bypasses the AI SDK transport and calls provider APIs directly.
 - `PROXY_DISABLE_STREAMING=true` disables stream requests
 - `PROXY_DISABLE_RESEARCH=true` blocks research stage requests
@@ -278,7 +295,7 @@ A `completion_error` log line carries `requestId`, `stage`, `providerId`,
 size), `durationMs`, a **bounded** `errorMessage`, a **redacted** `responseBodySnippet`,
 the closed contract kind/version when present, `schemaFailureCategory` for
 schema/object failures, and a typed `failureKind`. `RetryError`s additionally carry `retryAttempts` and a
-one-level, fully-redacted `lastError` summary; `NoObjectGeneratedError`s carry
+one-level, exact-credential-scrubbed `lastError` summary; `NoObjectGeneratedError`s carry
 `textChars` (the length of the failed model output — never its content).
 
 `failureKind` is one of:
@@ -293,10 +310,15 @@ one-level, fully-redacted `lastError` summary; `NoObjectGeneratedError`s carry
 | `worker-timeout` | The SDK's `timeout: { totalMs }` fired (`AbortSignal.timeout` → `TimeoutError`). |
 | `unknown` | Anything else. |
 
-**Why messages are bounded/redacted.** `errorMessage` is always trimmed and capped
-(`ERROR_MESSAGE_MAX_CHARS`), and any upstream body snippet is parsed, key-allowlisted,
-and redacted (`sanitizeJsonSnippet`) so secrets, full prompts, source material, and raw
-provider bodies never reach logs or client payloads. The fallback `FetchTransport` throws
+**Why the bounded error line is redacted.** On the `completion_error` event,
+`errorMessage` is always trimmed and capped
+(`ERROR_MESSAGE_MAX_CHARS`) and exact configured credentials are scrubbed, but
+the remaining bounded provider message can still contain prompt or source text.
+Sentry deliberately drops `errorMessage`, and normal clients receive only the
+masked failure payload. Any `responseBodySnippet` is separately parsed,
+key-allowlisted, and content-redacted (`sanitizeJsonSnippet`). The separate
+credential-scrubbed `ai_debug_capture` events deliberately retain the complete
+development material as documented under `AI_DEBUG_LOG_QUEUE` above. The fallback `FetchTransport` throws
 a structured `UpstreamHttpError` with a fixed message rather than embedding raw response
 text. Normal clients receive `{ error: 'Proxy request failed', requestId, failureKind }`;
 admin-bypass clients (`X-Admin-Bypass`, debug only) additionally receive `details` with the

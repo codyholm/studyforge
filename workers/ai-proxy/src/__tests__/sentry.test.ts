@@ -160,7 +160,7 @@ describe('buildCompletionErrorEvent', () => {
     expect(event.tags.upstream_host).toBe(oversized.slice(0, 64));
   });
 
-  it('builds contexts.completion_error as an explicit allowlist, dropping errorMessage', () => {
+  it('builds contexts.completion_error as an explicit content-safe bounded allowlist', () => {
     const event = buildCompletionErrorEvent(SUMMARY, META);
     expect(Object.keys(event.contexts.completion_error).sort()).toEqual(
       [
@@ -168,13 +168,14 @@ describe('buildCompletionErrorEvent', () => {
         'errorName',
         'failureKind',
         'isRetryable',
+        'lastError',
         'responseBodySnippet',
         'statusCode',
         'type',
         'upstreamUrlHost',
       ].sort(),
     );
-    expect(event.contexts.completion_error).not.toHaveProperty('errorMessage');
+    expect(event.contexts.completion_error.errorMessage).toBeUndefined();
   });
 
   it('keeps legacy tags and contexts unchanged when operation context is omitted', () => {

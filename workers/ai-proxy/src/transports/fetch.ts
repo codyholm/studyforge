@@ -31,6 +31,7 @@ function mapAnthropicResponse(payload: Record<string, unknown>): TransportResult
       outputTokens: Number(usage.output_tokens ?? 0),
     },
     finishReason: (payload.stop_reason as string | undefined) ?? 'stop',
+    raw: payload,
   };
 }
 
@@ -47,6 +48,7 @@ function mapOpenAIResponse(payload: Record<string, unknown>): TransportResult {
       outputTokens: Number(usage.completion_tokens ?? 0),
     },
     finishReason: (firstChoice.finish_reason as string | undefined) ?? 'stop',
+    raw: payload,
   };
 }
 

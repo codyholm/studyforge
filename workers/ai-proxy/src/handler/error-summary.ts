@@ -24,16 +24,17 @@ export interface CompletionErrorSummary {
   responseBodySnippet?: string;
   /** RetryError only: number of nested per-attempt errors (count, never content). */
   retryAttempts?: number;
-  /** RetryError only: one-level bounded summary; retained telemetry omits its message content. */
+  /** RetryError only: one-level bounded summary with an exact-secret-scrubbed message. */
   lastError?: CompletionErrorSummary;
   /** NoObjectGeneratedError only: length of the raw failed model output, never its content. */
   textChars?: number;
 }
 
-type ContentSafeCompletionErrorFields = Pick<
+type CompletionErrorTelemetryFields = Pick<
   CompletionErrorSummary,
   | 'failureKind'
   | 'errorName'
+  | 'errorMessage'
   | 'statusCode'
   | 'code'
   | 'type'
@@ -46,8 +47,8 @@ type ContentSafeCompletionErrorFields = Pick<
   | 'textChars'
 >;
 
-type CompletionErrorLogFields = ContentSafeCompletionErrorFields & {
-  lastError?: ContentSafeCompletionErrorFields;
+type CompletionErrorLogFields = CompletionErrorTelemetryFields & {
+  lastError?: CompletionErrorTelemetryFields;
 };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -154,10 +155,10 @@ export function summarizeCompletionError(error: unknown): CompletionErrorSummary
 
 /**
  * Build the bounded completion summary used by client/admin error construction.
- * `errorMessage` remains available for that compatibility contract, but retained
- * telemetry projects it out explicitly below because bounding does not make raw
- * provider content safe to store. `allowDrillDown` gates the one-level RetryError
- * `.lastError` recursion so the in-memory summary itself remains bounded.
+ * `errorMessage` remains available for client/admin compatibility and bounded
+ * operator telemetry. `logCompletionError` exact-secret-scrubs it before either
+ * retained destination. `allowDrillDown` gates the one-level RetryError
+ * `.lastError` recursion so the summary remains bounded.
  */
 function buildCompletionErrorSummary(error: unknown, allowDrillDown: boolean): CompletionErrorSummary {
   const record = isRecord(error) ? error : undefined;
@@ -207,8 +208,8 @@ function buildCompletionErrorSummary(error: unknown, allowDrillDown: boolean): C
   }
 
   // RetryError: surface the actionable nested detail without becoming opaque or
-  // unbounded — a count of attempts plus a one-level bounded lastError. The log
-  // projection below removes its content-bearing errorMessage before retention.
+  // unbounded — a count of attempts plus a one-level bounded lastError. Exact
+  // configured credentials are scrubbed before the message is retained.
   if (failureKind === 'sdk-retry-error') {
     if (Array.isArray(record?.errors)) {
       summary.retryAttempts = record.errors.length;
@@ -221,12 +222,13 @@ function buildCompletionErrorSummary(error: unknown, allowDrillDown: boolean): C
   return summary;
 }
 
-function contentSafeCompletionErrorFields(
+function completionErrorTelemetryFields(
   summary: CompletionErrorSummary,
-): ContentSafeCompletionErrorFields {
+): CompletionErrorTelemetryFields {
   return {
     failureKind: summary.failureKind,
     errorName: summary.errorName,
+    errorMessage: summary.errorMessage,
     statusCode: summary.statusCode,
     code: summary.code,
     type: summary.type,
@@ -241,10 +243,72 @@ function contentSafeCompletionErrorFields(
 }
 
 function completionErrorLogFields(summary: CompletionErrorSummary): CompletionErrorLogFields {
-  const fields = contentSafeCompletionErrorFields(summary);
+  const fields = completionErrorTelemetryFields(summary);
   return summary.lastError
-    ? { ...fields, lastError: contentSafeCompletionErrorFields(summary.lastError) }
+    ? { ...fields, lastError: completionErrorTelemetryFields(summary.lastError) }
     : fields;
+}
+
+function scrubExactSecrets(value: string, secrets: string[]): string {
+  let scrubbed = value;
+  for (const secret of [...new Set(secrets.filter(Boolean))].sort(
+    (left, right) => right.length - left.length,
+  )) {
+    scrubbed = scrubbed.split(secret).join('[redacted]');
+  }
+  return scrubbed;
+}
+
+function scrubSummarySecrets(
+  summary: CompletionErrorSummary,
+  secrets: string[],
+): CompletionErrorSummary {
+  const scrubOptional = (value: string | undefined): string | undefined =>
+    value ? scrubExactSecrets(value, secrets) : undefined;
+  return {
+    ...summary,
+    errorName: scrubExactSecrets(summary.errorName, secrets),
+    errorMessage: scrubExactSecrets(summary.errorMessage, secrets),
+    code: scrubOptional(summary.code),
+    type: scrubOptional(summary.type),
+    upstreamUrlHost: scrubOptional(summary.upstreamUrlHost),
+    upstreamUrlPath: scrubOptional(summary.upstreamUrlPath),
+    responseBodySnippet: scrubOptional(summary.responseBodySnippet),
+    upstreamResponseHeaders: summary.upstreamResponseHeaders
+      ? Object.fromEntries(
+          Object.entries(summary.upstreamResponseHeaders).map(([key, value]) => [
+            key,
+            scrubExactSecrets(value, secrets),
+          ]),
+        )
+      : undefined,
+    lastError: summary.lastError
+      ? scrubSummarySecrets(summary.lastError, secrets)
+      : undefined,
+  };
+}
+
+function scrubOperationSecrets(
+  operation: GenerationOperationContext,
+  secrets: string[],
+): GenerationOperationContext {
+  const scrub = (value: string): string => scrubExactSecrets(value, secrets);
+  if (operation.phase === 'planning') {
+    return {
+      ...operation,
+      generationId: scrub(operation.generationId),
+      requestId: scrub(operation.requestId),
+      ...(operation.courseId ? { courseId: scrub(operation.courseId) } : {}),
+    };
+  }
+  return {
+    ...operation,
+    generationId: scrub(operation.generationId),
+    requestId: scrub(operation.requestId),
+    manifestHash: scrub(operation.manifestHash),
+    milestoneId: scrub(operation.milestoneId),
+    ...(operation.courseId ? { courseId: scrub(operation.courseId) } : {}),
+  };
 }
 
 function clientErrorDetails(summary: CompletionErrorSummary): string {
@@ -290,9 +354,9 @@ export function completionErrorPayload(
 
 /**
  * Emit the structured `completion_error` log for a failed /v1/complete request
- * through an explicit content-safe allowlist, and return the complete bounded
- * completion error summary used to build the client response.
- * Shared by the pre-attempt provider-routing guard (the attempt-accounting contract) and the
+ * through an explicit bounded, credential-scrubbed allowlist, and return the
+ * complete bounded error summary used to build the client response.
+ * Shared by the pre-attempt provider-routing guard and the
  * main upstream-failure catch so the two failure paths cannot drift in either the
  * log shape or the classifier they feed into `completionErrorPayload`.
  */
@@ -306,10 +370,22 @@ export function logCompletionError(options: {
   durationMs: number;
   env: ProxyEnv;
   ctx?: ExecutionContext;
+  secrets?: string[];
 }): CompletionErrorSummary {
-  const summary = summarizeCompletionError(options.error);
-  const stage = inferStage(options.payload) ?? 'unknown';
-  const operation = options.operation;
+  const summary = scrubSummarySecrets(
+    summarizeCompletionError(options.error),
+    options.secrets ?? [],
+  );
+  const secrets = options.secrets ?? [];
+  const scrub = (value: string): string => scrubExactSecrets(value, secrets);
+  const stage = scrub(inferStage(options.payload) ?? 'unknown');
+  const providerId = scrub(options.payload.providerId);
+  const modelId = scrub(options.payload.modelId);
+  const requestId = options.requestId ? scrub(options.requestId) : undefined;
+  const toolsRequested = (options.payload.request.tools ?? []).map(scrub);
+  const operation = options.operation
+    ? scrubOperationSecrets(options.operation, secrets)
+    : undefined;
   const schemaFailureCategory = summary.failureKind === 'schema-validation'
     || summary.failureKind === 'sdk-no-object-generated'
     ? summary.failureKind
@@ -317,10 +393,10 @@ export function logCompletionError(options: {
   console.error({
     event: 'completion_error',
     stage,
-    providerId: options.payload.providerId,
-    modelId: options.payload.modelId,
+    providerId,
+    modelId,
     authType: options.authType,
-    requestId: options.requestId,
+    requestId,
     structured: Boolean(options.payload.structured || options.payload.structuredOutput),
     ...((options.payload.structured || options.payload.structuredOutput)
       ? {
@@ -329,7 +405,7 @@ export function logCompletionError(options: {
         }
       : {}),
     stream: Boolean(options.payload.stream),
-    toolsRequested: options.payload.request.tools ?? [],
+    toolsRequested,
     maxTokens: options.payload.request.maxTokens,
     bodyChars: options.bodyChars,
     durationMs: options.durationMs,
@@ -347,17 +423,17 @@ export function logCompletionError(options: {
       : {}),
     ...completionErrorLogFields(summary),
   });
-  // Deliver the same bounded summary to Sentry, whose event builder applies its
-  // own explicit content-safe allowlist. No-op when SENTRY_DSN is unset.
+  // Deliver the same bounded, credential-scrubbed summary to Sentry, whose event
+  // builder applies its own explicit allowlist. No-op when SENTRY_DSN is unset.
   captureCompletionError({
     env: options.env,
     ctx: options.ctx,
     summary,
     meta: {
-      requestId: options.requestId,
+      requestId,
       stage,
-      providerId: options.payload.providerId,
-      modelId: options.payload.modelId,
+      providerId,
+      modelId,
       structuredOutputKind: options.payload.structuredOutput?.kind
         ?? (options.payload.structured ? 'course' : undefined),
       structuredOutputVersion: options.payload.structuredOutput?.version

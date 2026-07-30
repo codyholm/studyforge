@@ -2,15 +2,10 @@
  * Zero-dependency Sentry delivery for completion failures.
  *
  * The worker already builds a `CompletionErrorSummary` for every failed
- * /v1/complete, but not every field on it carries the same safety guarantee:
- * `errorMessage` (and a nested RetryError's `lastError.errorMessage`) is only
- * length-bounded, never content-redacted, and AI-SDK errors commonly build that
- * message from the parsed upstream body. This module therefore does NOT forward
- * the summary verbatim — `buildCompletionErrorEvent` sends an explicit allowlist
- * of the fields that ARE safe (classification fields plus the content-redacted
- * `responseBodySnippet`), tagged with the same requestId so a single id joins the
- * mobile event, the worker event, and the Cloudflare Workers Logs line. The log
- * path applies a sibling explicit allowlist and also excludes `errorMessage`.
+ * /v1/complete. This module forwards an explicit bounded allowlist: searchable
+ * classification fields and the content-redacted `responseBodySnippet`. Full
+ * prompts, error messages, model output, provider bodies, and stacks remain
+ * exclusive to the credential-scrubbed Workers Logs debug capture.
  *
  * We hand-roll the envelope rather than depend on `@sentry/cloudflare`:
  * the SDK requires the `nodejs_compat` flag and
@@ -96,12 +91,11 @@ export function parseSentryDsn(dsn: string): ParsedDsn | null {
  * `sdk-api-call-error` diagnosable without risking an oversized tag silently
  * dropping the event.
  *
- * `contexts.completion_error` is an EXPLICIT allowlist, not `{ ...summary }`:
- * `summary.errorMessage` (and a nested RetryError's `lastError.errorMessage`) is
- * only length-bounded (`boundErrorMessage`, 300 chars) — unlike `responseBodySnippet`,
- * it is never content-redacted, and AI-SDK errors commonly build `.message` from the
- * parsed upstream body. An explicit field list (rather than spread-minus-delete) means
- * a future field added to `CompletionErrorSummary` cannot silently start flowing here.
+ * `contexts.completion_error` is an EXPLICIT allowlist, not `{ ...summary }`, so
+ * a future field added to `CompletionErrorSummary` cannot silently start flowing
+ * to Sentry. `logCompletionError` bounds and exact-secret-scrubs messages before
+ * this event is built. Error messages stay out of Sentry because provider
+ * messages may echo source or prompt content.
  */
 export function buildCompletionErrorEvent(
   summary: CompletionErrorSummary,
@@ -169,6 +163,16 @@ export function buildCompletionErrorEvent(
         isRetryable: summary.isRetryable,
         upstreamUrlHost: summary.upstreamUrlHost,
         responseBodySnippet: summary.responseBodySnippet,
+        lastError: summary.lastError
+          ? {
+              failureKind: summary.lastError.failureKind,
+              errorName: summary.lastError.errorName,
+              statusCode: summary.lastError.statusCode,
+              code: summary.lastError.code,
+              type: summary.lastError.type,
+              isRetryable: summary.lastError.isRetryable,
+            }
+          : undefined,
       },
       ...(operation
         ? {
