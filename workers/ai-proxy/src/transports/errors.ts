@@ -5,13 +5,15 @@ import { sanitizeJsonSnippet } from '../redaction.js';
  *
  * The message is ALWAYS the fixed, non-secret string `'Upstream provider request
  * failed'` — raw upstream response text is NEVER embedded in `Error.message`.
- * The raw body is parsed, redacted, and bounded through the shared
- * `sanitizeJsonSnippet` before being stored on `responseBodySnippet`, so the
- * error is safe by construction wherever it is logged or surfaced.
+ * The normal telemetry path uses the redacted, bounded `responseBodySnippet`.
+ * `debugResponseBody` retains the complete body in memory for the
+ * credential-scrubbed Workers Logs debug capture and must never be spread into
+ * the bounded completion summary.
  */
 export class UpstreamHttpError extends Error {
   readonly status: number;
   readonly responseBodySnippet: string;
+  readonly debugResponseBody: string;
   readonly provider?: string;
 
   constructor(status: number, rawResponseBody: string, provider?: string, apiKey?: string) {
@@ -24,6 +26,7 @@ export class UpstreamHttpError extends Error {
     this.responseBodySnippet = sanitizeJsonSnippet(rawResponseBody, {
       secretsToScrub: apiKey ? [apiKey] : [],
     });
+    this.debugResponseBody = rawResponseBody;
     this.provider = provider;
   }
 }

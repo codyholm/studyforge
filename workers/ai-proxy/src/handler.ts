@@ -21,6 +21,11 @@ import {
 } from './structured-output-catalog.js';
 import { normalizeOperationContext } from './operation-context.js';
 import type { Transport, TransportRequest, TransportResult } from './transports/types.js';
+import {
+  captureDebugOutcome,
+  captureDebugRequest,
+  type DebugCaptureMeta,
+} from './debug-capture.js';
 import type {
   ExecutionContext,
   ProxyCompletionRequest,
@@ -51,6 +56,7 @@ import {
 } from './handler/auth.js';
 import {
   isResearchRequest,
+  inferStage,
   logCompletionUsage,
   logCompletionRejection,
   logSourceVerifyUsage,
@@ -354,6 +360,49 @@ function toTransportRequest(
     temperature: payload.request.temperature,
     responseFormat: payload.request.responseFormat,
     tools: payload.request.tools,
+  };
+}
+
+function debugCaptureSecrets(
+  env: ProxyEnv,
+  providerRouteKey?: string,
+  byokKey?: string | null,
+): string[] {
+  return [
+    env.APP_SECRET,
+    env.ADMIN_SECRET,
+    env.SYNTHETIC_API_KEY,
+    env.ANTHROPIC_KEY,
+    env.GOOGLE_KEY,
+    env.OPENAI_KEY,
+    env.SENTRY_DSN,
+    providerRouteKey,
+    byokKey ?? undefined,
+  ].filter((secret): secret is string => Boolean(secret));
+}
+
+function transportMetadataForCapture(
+  result: Pick<
+    TransportResult,
+    | 'usage'
+    | 'finishReason'
+    | 'sources'
+    | 'search'
+    | 'research'
+    | 'stepCount'
+    | 'toolCallCount'
+    | 'raw'
+  >,
+): Record<string, unknown> {
+  return {
+    usage: result.usage,
+    finishReason: result.finishReason,
+    sources: result.sources,
+    search: result.search,
+    research: result.research,
+    stepCount: result.stepCount,
+    toolCallCount: result.toolCallCount,
+    raw: result.raw,
   };
 }
 
@@ -1243,8 +1292,39 @@ export async function handleProxyRequest(
       durationMs: Date.now() - completionStartedAt,
       env,
       ctx,
+      secrets: debugCaptureSecrets(env, undefined, byokKey),
     });
     return json(500, completionErrorPayload(summary, Boolean(context.adminBypass), requestId));
+  }
+
+  const structuredContract = payload.structuredOutput
+    ?? (payload.structured ? { kind: 'course', version: 1 } as const : undefined);
+  // The raw-fetch fallback has no bounded search/inspection tool loop.
+  // Research therefore stays on the Vercel AI transport even when ordinary
+  // completions are forced through TRANSPORT_OVERRIDE=fetch.
+  const transport = selectTransport(env, structuredContract);
+  const transportReq = toTransportRequest(payload, providerRoute);
+  const captureSecrets = debugCaptureSecrets(env, providerRoute.apiKey, byokKey);
+  const captureMeta: DebugCaptureMeta | undefined = requestId
+    ? {
+        captureAttemptId: crypto.randomUUID(),
+        requestId,
+        stage: inferStage(payload) ?? 'unknown',
+        authType,
+        providerId: providerRoute.providerId,
+        modelId: payload.modelId,
+        transport: transport.name,
+        ...(operation ? { operation } : {}),
+      }
+    : undefined;
+  if (!payload.stream && captureMeta) {
+    captureDebugRequest({
+      meta: captureMeta,
+      payload,
+      secrets: captureSecrets,
+      env,
+      ctx,
+    });
   }
 
   let streamingResponse = false;
@@ -1287,18 +1367,17 @@ export async function handleProxyRequest(
   try {
     // beginRequest ran before routing — a routing failure is handled
     // above via the 'not-attempted' finalize and never reaches this point.
-    const structuredContract = payload.structuredOutput
-      ?? (payload.structured ? { kind: 'course', version: 1 } as const : undefined);
-    // The raw-fetch fallback has no bounded search/inspection tool loop.
-    // Research therefore stays on the Vercel AI transport even when ordinary
-    // completions are forced through TRANSPORT_OVERRIDE=fetch.
-    const transport = selectTransport(env, structuredContract);
-    const transportReq = toTransportRequest(payload, providerRoute);
-
     let responsePayload: ProxyCompletionResponse;
     let responseMetadata: Pick<
       TransportResult,
-      'usage' | 'finishReason' | 'sources' | 'search' | 'research' | 'stepCount' | 'toolCallCount'
+      | 'usage'
+      | 'finishReason'
+      | 'sources'
+      | 'search'
+      | 'research'
+      | 'stepCount'
+      | 'toolCallCount'
+      | 'raw'
     >;
 
     if (structuredContract?.kind === 'research-report-draft') {
@@ -1432,6 +1511,20 @@ export async function handleProxyRequest(
     // logging so that if it throws, the catch's failure-mark is a no-op
     // (single outcome, completeRequestOnce's own guard).
     await completeRequestOnce('success', responsePayload);
+    if (captureMeta) {
+      captureDebugOutcome({
+        meta: captureMeta,
+        outcome: 'success',
+        durationMs: Date.now() - completionStartedAt,
+        response: {
+          clientPayload: responsePayload,
+          transportMetadata: transportMetadataForCapture(responseMetadata),
+        },
+        secrets: captureSecrets,
+        env,
+        ctx,
+      });
+    }
     logCompletionUsage({
       payload,
       result: responseMetadata,
@@ -1451,6 +1544,17 @@ export async function handleProxyRequest(
     // throw).
     await completeRequestOnce('failure');
 
+    if (captureMeta) {
+      captureDebugOutcome({
+        meta: captureMeta,
+        outcome: 'failure',
+        durationMs: Date.now() - completionStartedAt,
+        error,
+        secrets: captureSecrets,
+        env,
+        ctx,
+      });
+    }
     const summary = logCompletionError({
       error,
       payload,
@@ -1461,6 +1565,7 @@ export async function handleProxyRequest(
       durationMs: Date.now() - completionStartedAt,
       env,
       ctx,
+      secrets: captureSecrets,
     });
     return json(500, completionErrorPayload(summary, Boolean(context.adminBypass), requestId));
   } finally {

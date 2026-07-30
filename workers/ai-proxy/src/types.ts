@@ -20,6 +20,36 @@ export interface ExecutionContext {
   passThroughOnException(): void;
 }
 
+export interface QueueSendResponse {
+  metadata: {
+    metrics: {
+      backlogCount: number;
+      backlogBytes: number;
+      oldestMessageTimestamp?: Date;
+    };
+  };
+}
+
+export interface Queue<Body = unknown> {
+  send(message: Body): Promise<QueueSendResponse>;
+}
+
+export interface QueueMessage<Body = unknown> {
+  readonly id: string;
+  readonly timestamp: Date;
+  readonly body: Body;
+  readonly attempts: number;
+  retry(options?: { delaySeconds?: number }): void;
+  ack(): void;
+}
+
+export interface MessageBatch<Body = unknown> {
+  readonly messages: readonly QueueMessage<Body>[];
+  readonly queue: string;
+  retryAll(options?: { delaySeconds?: number }): void;
+  ackAll(): void;
+}
+
 // ---------------------------------------------------------------------------
 // Hand-rolled minimal Durable Object types — only what DeviceGuardDO's
 // caller and storage adapter use. Deliberately NOT @cloudflare/workers-types
@@ -237,4 +267,7 @@ export interface ProxyEnv {
   // atomic concurrency/idempotency/quota accounting. Absent in local Express
   // dev (no wrangler runtime) — see rate-limit.ts's in-memory fallback.
   DEVICE_GUARD?: DurableObjectNamespace;
+  // Credential-scrubbed full AI request/outcome chunks. The same Worker
+  // consumes this queue one message per invocation and writes Workers Logs.
+  AI_DEBUG_LOG_QUEUE?: Queue<import('./debug-capture.js').DebugCaptureChunk>;
 }

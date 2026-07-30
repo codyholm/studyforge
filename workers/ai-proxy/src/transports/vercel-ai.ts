@@ -496,6 +496,14 @@ export class VercelAITransport implements Transport {
       search: augmentedSearch.search,
       stepCount: countSteps(result),
       toolCallCount: countToolCalls(result),
+      raw: {
+        rawFinishReason: result.rawFinishReason,
+        warnings: result.warnings,
+        request: result.request,
+        response: result.response,
+        providerMetadata: result.providerMetadata,
+        steps: result.steps,
+      },
     };
   }
 
@@ -581,6 +589,12 @@ export class VercelAITransport implements Transport {
       finishReason: result.finishReason,
       stepCount: 1,
       toolCallCount: 0,
+      raw: {
+        warnings: result.warnings,
+        request: result.request,
+        response: result.response,
+        providerMetadata: result.providerMetadata,
+      },
     };
   }
 }

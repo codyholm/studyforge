@@ -166,7 +166,13 @@ describe('research operation state', () => {
         output: { overview: '', themes: [], candidates: [] },
         totalUsage: { inputTokens: 90, outputTokens: 30 },
         finishReason: 'stop',
-        steps: [{ toolCalls: [{}] }, { toolCalls: [] }],
+        request: { body: '{"prompt":"full request"}' },
+        response: { id: 'provider-response-1', body: { output: 'full response' } },
+        providerMetadata: { synthetic: { traceId: 'trace-1' } },
+        steps: [
+          { toolCalls: [{ toolName: 'search_web' }], toolResults: [{ output: 'full search result' }] },
+          { toolCalls: [], toolResults: [], text: 'full final model text' },
+        ],
       };
     });
 
@@ -193,5 +199,19 @@ describe('research operation state', () => {
     expect(result.usage).toEqual({ inputTokens: 90, outputTokens: 30 });
     expect(result.stepCount).toBe(2);
     expect(result.toolCallCount).toBe(1);
+    expect(result.raw).toMatchObject({
+      request: { body: '{"prompt":"full request"}' },
+      response: { id: 'provider-response-1', body: { output: 'full response' } },
+      providerMetadata: { synthetic: { traceId: 'trace-1' } },
+      steps: [
+        {
+          toolCalls: [{ toolName: 'search_web' }],
+          toolResults: [{ output: 'full search result' }],
+        },
+        {
+          text: 'full final model text',
+        },
+      ],
+    });
   });
 });

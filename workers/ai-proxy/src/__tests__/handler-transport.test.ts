@@ -14,7 +14,13 @@ import { VercelAITransport } from '../transports/vercel-ai.js';
 import { FetchTransport } from '../transports/fetch.js';
 import * as rateLimit from '../rate-limit.js';
 import * as dnsResolve from '../dns-resolve.js';
-import type { ProxyCompletionRequest } from '../types.js';
+import type { DebugCaptureChunk } from '../debug-capture.js';
+import type {
+  ExecutionContext,
+  ProxyCompletionRequest,
+  ProxyEnv,
+  QueueSendResponse,
+} from '../types.js';
 import { createRequest, defaultEnv } from './handler-test-utils.js';
 
 
@@ -46,6 +52,57 @@ const { hang, telemetrySentinels } = vi.hoisted(() => {
   } as const;
   return { hang, telemetrySentinels };
 });
+
+function debugCaptureDocument(
+  messages: DebugCaptureChunk[],
+  phase: 'request' | 'outcome',
+): Record<string, unknown> {
+  const chunks = messages
+    .filter((value) => value.event === 'ai_debug_capture' && value.phase === phase)
+    .sort((left, right) => left.chunkIndex - right.chunkIndex);
+
+  if (chunks.length === 0) {
+    throw new Error(`Missing ${phase} debug capture`);
+  }
+  return JSON.parse(chunks.map((chunk) => chunk.payloadJsonChunk).join('')) as Record<string, unknown>;
+}
+
+function debugCaptureRuntime(options?: { rejectWith?: Error }) {
+  const messages: DebugCaptureChunk[] = [];
+  const pending: Promise<unknown>[] = [];
+  const env: Pick<ProxyEnv, 'AI_DEBUG_LOG_QUEUE'> = {
+    AI_DEBUG_LOG_QUEUE: {
+      async send(message): Promise<QueueSendResponse> {
+        if (options?.rejectWith) {
+          throw options.rejectWith;
+        }
+        messages.push(message);
+        return {
+          metadata: {
+            metrics: {
+              backlogCount: 0,
+              backlogBytes: 0,
+            },
+          },
+        };
+      },
+    },
+  };
+  const ctx: ExecutionContext = {
+    waitUntil(promise) {
+      pending.push(promise);
+    },
+    passThroughOnException() {},
+  };
+  return {
+    env,
+    ctx,
+    messages,
+    async settle() {
+      await Promise.all(pending);
+    },
+  };
+}
 
 // Mock transports and rate limiting
 vi.mock('../transports/vercel-ai.js', () => ({
@@ -185,8 +242,8 @@ vi.mock('../transports/vercel-ai.js', () => ({
 
       if (request.modelId === 'throw-hostile-upstream-in-bound') {
         // Same threat model as `throw-hostile-upstream`, but every sentinel sits
-        // WITHIN the 300-char `errorMessage` bound. This proves content is removed
-        // rather than hidden accidentally by truncation after the cutoff.
+        // WITHIN the 300-char `errorMessage` bound. This proves configured
+        // credentials are scrubbed rather than hidden by truncation.
         const { providerKey, privateSource, privatePrompt } = telemetrySentinels.topLevel;
         const error = new Error(
           `Upstream provider error: key=${providerKey}; source=${privateSource}; prompt=${privatePrompt}`,
@@ -927,8 +984,8 @@ describe('handleProxyRequest', () => {
           server: 'cloudflare',
         },
         responseBodySnippet: '{"error":"[redacted]"}',
+        errorMessage: 'upstream timed out',
       });
-      expect(payload).not.toHaveProperty('errorMessage');
       expect(JSON.stringify(payload)).not.toContain('Generate secret prompt');
       expect(JSON.stringify(payload)).not.toContain('Private source title');
       expect(JSON.stringify(payload)).not.toContain('Private source text');
@@ -1070,7 +1127,11 @@ describe('handleProxyRequest', () => {
       const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
       const secret = 'sk-live-HOSTILE-SECRET-doNotLog-9f8e7d6c5b4a';
       const req = createRequest({
-        headers: { 'X-Admin-Bypass': 'debug-secret', 'X-Request-ID': 'req-admin-hostile' },
+        headers: {
+          'X-Admin-Bypass': 'debug-secret',
+          'X-Request-ID': 'req-admin-hostile',
+          'X-BYOK-Key': secret,
+        },
         body: {
           providerId: 'anthropic',
           modelId: 'throw-hostile-upstream',
@@ -1105,14 +1166,15 @@ describe('handleProxyRequest', () => {
       const logPayload = errorCall?.[0] as Record<string, unknown>;
       expect(JSON.stringify(logPayload)).not.toContain(secret);
       expect(logPayload.failureKind).toBe('sdk-api-call-error');
-      expect(logPayload).not.toHaveProperty('errorMessage');
+      expect(logPayload.errorMessage).toEqual(expect.any(String));
       expect(logPayload.responseBodySnippet).toBe('{"error":"[redacted]"}');
       errorSpy.mockRestore();
     });
 
-    it('retains RetryError classification and attempt metadata without nested provider message content', async () => {
+    it('retains RetryError classification, bounded nested messages, and credential scrubbing', async () => {
       const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
       const req = createRequest({
+        headers: { 'X-BYOK-Key': telemetrySentinels.nested.providerKey },
         body: {
           providerId: 'anthropic',
           modelId: 'throw-retry-error',
@@ -1147,10 +1209,9 @@ describe('handleProxyRequest', () => {
       // The nested lastError never drills down further (one level only).
       expect(lastError.lastError).toBeUndefined();
       const serializedLog = JSON.stringify(logPayload);
-      for (const sentinel of Object.values(telemetrySentinels.nested)) {
-        expect(serializedLog).not.toContain(sentinel);
-      }
-      expect(serializedLog).not.toContain('nested secret prompt');
+      expect(serializedLog).not.toContain(telemetrySentinels.nested.providerKey);
+      expect(serializedLog).toContain(telemetrySentinels.nested.privateSource);
+      expect(serializedLog).toContain(telemetrySentinels.nested.privatePrompt);
       errorSpy.mockRestore();
     });
 
@@ -1415,13 +1476,16 @@ describe('handleProxyRequest', () => {
         errorSpy.mockRestore();
       });
 
-      it('keeps in-bound provider message content out of Sentry and retained Worker logs', async () => {
+      it('keeps private provider messages in Workers Logs but out of Sentry', async () => {
         const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
         const fetchSpy = vi
           .spyOn(globalThis, 'fetch')
           .mockResolvedValue(new Response(null, { status: 200 }));
         const req = createRequest({
-          headers: { 'X-Request-ID': 'req-sentry-bound' },
+          headers: {
+            'X-Request-ID': 'req-sentry-bound',
+            'X-BYOK-Key': telemetrySentinels.topLevel.providerKey,
+          },
           body: {
             providerId: 'anthropic',
             modelId: 'throw-hostile-upstream-in-bound',
@@ -1449,25 +1513,25 @@ describe('handleProxyRequest', () => {
           statusCode: 500,
         });
         const serializedLog = JSON.stringify(logPayload);
-        for (const sentinel of Object.values(telemetrySentinels.topLevel)) {
-          expect(serializedLog).not.toContain(sentinel);
-        }
+        expect(serializedLog).not.toContain(telemetrySentinels.topLevel.providerKey);
+        expect(serializedLog).toContain(telemetrySentinels.topLevel.privateSource);
+        expect(serializedLog).toContain(telemetrySentinels.topLevel.privatePrompt);
 
         expect(fetchSpy).toHaveBeenCalledTimes(1);
         const [, init] = fetchSpy.mock.calls[0];
         const envelope = String(init?.body);
-        // Every sentinel sits inside the 300-char bound where `errorMessage`
-        // would otherwise carry it verbatim.
-        for (const sentinel of Object.values(telemetrySentinels.topLevel)) {
-          expect(envelope).not.toContain(sentinel);
-        }
+        // Sentry stays classification-only; private provider text is retained
+        // exclusively by the credential-scrubbed Workers Logs capture.
+        expect(envelope).not.toContain(telemetrySentinels.topLevel.providerKey);
+        expect(envelope).not.toContain(telemetrySentinels.topLevel.privateSource);
+        expect(envelope).not.toContain(telemetrySentinels.topLevel.privatePrompt);
         expect(envelope).not.toContain('Upstream provider error');
 
         const event = JSON.parse(envelope.split('\n')[2]) as {
           contexts: { completion_error: Record<string, unknown> };
         };
-        // Explicit allowlist, not `{ ...summary }`: `errorMessage` is absent, and
-        // no other (present or future) summary field rides along unannounced.
+        // Explicit allowlist, not `{ ...summary }`: bounded actionable messages
+        // are present, and no future summary field rides along unannounced.
         expect(Object.keys(event.contexts.completion_error).sort()).toEqual(
           [
             'code',
@@ -1493,6 +1557,175 @@ describe('handleProxyRequest', () => {
         fetchSpy.mockRestore();
         errorSpy.mockRestore();
       });
+
+    describe('Workers Logs AI debug capture', () => {
+      const requestId = '0198f704-78d2-7f4e-82d3-0242ac120002';
+
+      it('logs the complete successful structured request, response, and transport metadata', async () => {
+        const capture = debugCaptureRuntime();
+        const byokKey = 'capture-byok-secret';
+        const req = createRequest({
+          headers: {
+            'X-Request-ID': requestId,
+            'X-BYOK-Key': byokKey,
+            Authorization: 'Bearer app-secret',
+          },
+          body: {
+            stage: 'generation',
+            providerId: 'anthropic',
+            modelId: 'claude-sonnet',
+            request: {
+              system: 'COMPLETE SYSTEM PROMPT',
+              messages: [{
+                role: 'user',
+                content: `COMPLETE SOURCE MATERIAL ${byokKey}`,
+              }],
+              maxTokens: 1_000,
+            },
+            structured: true,
+          },
+        });
+
+        const res = await handleProxyRequest(req, {
+          ...defaultEnv,
+          APP_SECRET: 'app-secret',
+          ADMIN_SECRET: 'admin-secret',
+          SENTRY_DSN: 'https://public@sentry.example/1',
+          ...capture.env,
+        }, capture.ctx);
+        await capture.settle();
+
+        expect(res.status).toBe(200);
+        const clientPayload = await res.json() as Record<string, unknown>;
+        expect(clientPayload.content).toBe('{"test": true}');
+        expect(debugCaptureDocument(capture.messages, 'request')).toMatchObject({
+          kind: 'ai-request',
+          meta: {
+            requestId,
+            stage: 'generation',
+            transport: 'vercel-ai',
+          },
+          payload: {
+            request: {
+              system: 'COMPLETE SYSTEM PROMPT',
+              messages: [{ content: 'COMPLETE SOURCE MATERIAL [redacted]' }],
+            },
+            structured: true,
+          },
+        });
+        expect(debugCaptureDocument(capture.messages, 'outcome')).toMatchObject({
+          kind: 'ai-outcome',
+          outcome: 'success',
+          response: {
+            clientPayload,
+            transportMetadata: {
+              usage: { inputTokens: 10, outputTokens: 20 },
+              finishReason: 'stop',
+              stepCount: 1,
+              toolCallCount: 0,
+            },
+          },
+        });
+        const serialized = JSON.stringify(capture.messages);
+        expect(serialized).not.toContain(byokKey);
+        expect(serialized).not.toContain('app-secret');
+        expect(serialized).not.toContain('admin-secret');
+      });
+
+      it('logs exact rejected NoObjectGeneratedError text beside the correlated completion error', async () => {
+        const capture = debugCaptureRuntime();
+        const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+        const rawOutput = 'PRIVATE MODEL OUTPUT DERIVED FROM SOURCE MATERIAL '.repeat(10);
+        const req = createRequest({
+          headers: { 'X-Request-ID': requestId },
+          body: {
+            providerId: 'anthropic',
+            modelId: 'throw-no-object',
+            request: {
+              system: 'FULL FAILURE SYSTEM PROMPT',
+              messages: [{ role: 'user', content: 'FULL FAILURE SOURCE MATERIAL' }],
+              maxTokens: 1_000,
+            },
+            structured: true,
+          },
+        });
+
+        const res = await handleProxyRequest(req, {
+          ...defaultEnv,
+          ...capture.env,
+        }, capture.ctx);
+        await capture.settle();
+
+        expect(res.status).toBe(500);
+        await expect(res.json()).resolves.toEqual({
+          error: 'Proxy request failed',
+          requestId,
+          failureKind: 'sdk-no-object-generated',
+        });
+        expect(debugCaptureDocument(capture.messages, 'request')).toMatchObject({
+          payload: {
+            request: {
+              system: 'FULL FAILURE SYSTEM PROMPT',
+              messages: [{ content: 'FULL FAILURE SOURCE MATERIAL' }],
+            },
+          },
+        });
+        expect(debugCaptureDocument(capture.messages, 'outcome')).toMatchObject({
+          outcome: 'failure',
+          error: {
+            name: 'AI_NoObjectGeneratedError',
+            message: 'No object generated: response did not match schema',
+            text: rawOutput,
+          },
+        });
+        const completionLog = errorSpy.mock.calls
+          .map(([value]) => value)
+          .find((value) =>
+            typeof value === 'object'
+            && value !== null
+            && (value as Record<string, unknown>).event === 'completion_error'
+          ) as Record<string, unknown>;
+        expect(completionLog).toMatchObject({
+          requestId,
+          failureKind: 'sdk-no-object-generated',
+          errorMessage: 'No object generated: response did not match schema',
+        });
+        expect(JSON.stringify(completionLog)).not.toContain(rawOutput);
+      });
+
+      it('keeps a successful response and accounting finalization unchanged when logging throws', async () => {
+        const capture = debugCaptureRuntime({
+          rejectWith: new Error('capture unavailable'),
+        });
+        const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+        const req = createRequest({
+          headers: { 'X-Request-ID': requestId },
+        });
+
+        const res = await handleProxyRequest(req, {
+          ...defaultEnv,
+          ...capture.env,
+        }, capture.ctx);
+        await capture.settle();
+
+        expect(res.status).toBe(200);
+        await expect(res.json()).resolves.toMatchObject({ content: 'mock response' });
+        expect(rateLimit.completeRequest).toHaveBeenCalledTimes(1);
+        expect(rateLimit.completeRequest).toHaveBeenCalledWith(
+          'test-device',
+          expect.objectContaining({
+            requestId,
+            response: expect.objectContaining({ content: 'mock response' }),
+          }),
+          undefined,
+        );
+        expect(errorSpy.mock.calls.filter(([value]) =>
+          typeof value === 'object'
+          && value !== null
+          && (value as Record<string, unknown>).event === 'ai_debug_capture_error'
+        )).toHaveLength(2);
+      });
+    });
 
       it('normalizes a hostile client-supplied stage to "unknown" before it reaches Sentry', async () => {
         const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});

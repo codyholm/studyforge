@@ -6,7 +6,6 @@
   "scripts": {
     "dev": "tsx src/server.ts",
     "dev:cf": "wrangler dev",
-    "dev:remote": "wrangler dev --remote",
     "build": "tsc --noEmit",
     "test": "vitest run",
     "deploy": "wrangler deploy",
