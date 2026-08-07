@@ -37,7 +37,7 @@ const ACCEPTED_CONTENT_TYPES = new Set([
 // connection, headers, AND the response-body stream read the caller performs on the
 // returned response — so this one signal bounds a slow server AND a stalled body
 // stream (verified: a signal-wired ReadableStream errors its pending read on abort).
-// NOTE: unlike /v1/complete (whose transports apply AI_BUDGETS.requestTimeoutMs=600s),
+// NOTE: unlike /v1/complete (whose transports apply the shared 600s provider timeout),
 // verifySourceUrls/handleScrape have NO outer request wrap — this per-chain bound plus
 // the batch budget below are the ONLY app-level limits on these routes; Cloudflare
 // platform wall-time is the backstop.

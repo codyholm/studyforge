@@ -3,9 +3,8 @@
  *
  * The worker already builds a `CompletionErrorSummary` for every failed
  * /v1/complete. This module forwards an explicit bounded allowlist: searchable
- * classification fields and the content-redacted `responseBodySnippet`. Full
- * prompts, error messages, model output, provider bodies, and stacks remain
- * exclusive to the credential-scrubbed Workers Logs debug capture.
+ * classification fields and content-free quantitative metadata. Full prompts,
+ * error messages, model output, provider bodies, and stacks are never included.
  *
  * We hand-roll the envelope rather than depend on `@sentry/cloudflare`:
  * the SDK requires the `nodejs_compat` flag and
@@ -15,6 +14,7 @@
  */
 
 import type { CompletionErrorSummary } from './handler.js';
+import type { QuantitativeCompletionMetadata } from './handler/logging.js';
 import type {
   ExecutionContext,
   GenerationOperationContext,
@@ -30,6 +30,7 @@ export interface SentryEventMeta {
   structuredOutputKind?: string;
   structuredOutputVersion?: number;
   operation?: GenerationOperationContext;
+  quantitative?: QuantitativeCompletionMetadata;
 }
 
 export interface SentryEvent {
@@ -117,12 +118,10 @@ export function buildCompletionErrorEvent(
   if (meta.structuredOutputVersion !== undefined) {
     tags.structured_output_version = capTagValue(String(meta.structuredOutputVersion));
   }
-  if (summary.upstreamUrlHost) {
-    tags.upstream_host = capTagValue(summary.upstreamUrlHost);
-  }
   if (
     summary.failureKind === 'schema-validation'
     || summary.failureKind === 'sdk-no-object-generated'
+    || summary.failureKind === 'output-length-exhaustion'
   ) {
     tags.schema_failure_category = capTagValue(summary.failureKind);
   }
@@ -161,18 +160,9 @@ export function buildCompletionErrorEvent(
         code: summary.code,
         type: summary.type,
         isRetryable: summary.isRetryable,
-        upstreamUrlHost: summary.upstreamUrlHost,
-        responseBodySnippet: summary.responseBodySnippet,
-        lastError: summary.lastError
-          ? {
-              failureKind: summary.lastError.failureKind,
-              errorName: summary.lastError.errorName,
-              statusCode: summary.lastError.statusCode,
-              code: summary.lastError.code,
-              type: summary.lastError.type,
-              isRetryable: summary.lastError.isRetryable,
-            }
-          : undefined,
+        retryAttempts: summary.retryAttempts,
+        textChars: summary.textChars,
+        ...meta.quantitative,
       },
       ...(operation
         ? {

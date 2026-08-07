@@ -9,6 +9,7 @@ import type {
 } from '../types.js';
 import type { TransportResult } from '../transports/types.js';
 import type { RequestContext } from './auth.js';
+import { resolveAIStagePolicyRevision } from '../shared-ai-config.js';
 
 export function inferStage(payload: ProxyCompletionRequest): ProxyCompletionRequest['stage'] | 'unknown' {
   // payload.stage is client-supplied; normalizePayload() does not validate it,
@@ -34,6 +35,64 @@ function countSources(result: { sources?: Array<{ url: string; title?: string }>
   return result.sources?.length ?? 0;
 }
 
+export interface QuantitativeCompletionMetadata {
+  stage: ProxyCompletionRequest['stage'] | 'unknown';
+  effectivePolicyRevision: number;
+  contractKind?: string;
+  contractRevision?: number;
+  configuredCompletionTokenCeiling?: number;
+  requestedItemCount?: number;
+  operationAttempt?: number;
+  finishReason?: string;
+  inputTokens?: number;
+  outputTokens?: number;
+  reasoningTokens?: number;
+}
+
+export function quantitativeCompletionMetadata(options: {
+  payload: ProxyCompletionRequest;
+  operation?: GenerationOperationContext;
+  usage?: { inputTokens?: number; outputTokens?: number; reasoningTokens?: number };
+  finishReason?: string;
+}): QuantitativeCompletionMetadata {
+  const stage = inferStage(options.payload);
+  const effectivePolicyRevision = options.payload.policyRevision ?? 1;
+  const policy = resolveAIStagePolicyRevision(effectivePolicyRevision);
+  const contract = options.payload.structuredOutput
+    ?? (options.payload.structured ? { kind: 'course' as const, version: 1 as const } : undefined);
+  const policyEntry = contract && policy
+    ? Object.values(policy.stages).find((entry) => (
+        entry.selector.stage === stage
+        && entry.selector.contracts.some((candidate) => (
+          candidate.kind === contract.kind && candidate.versions.includes(contract.version)
+        ))
+      ))
+    : undefined;
+  const requestedItemCount = contract && 'requestedCount' in contract
+    ? contract.requestedCount
+    : undefined;
+  return {
+    stage,
+    effectivePolicyRevision,
+    ...(contract ? { contractKind: contract.kind, contractRevision: contract.version } : {}),
+    ...(policyEntry
+      ? { configuredCompletionTokenCeiling: policyEntry.completionTokenCeiling }
+      : {}),
+    ...(requestedItemCount === undefined ? {} : { requestedItemCount }),
+    ...(options.operation ? { operationAttempt: options.operation.attempt } : {}),
+    ...(options.finishReason ? { finishReason: options.finishReason } : {}),
+    ...(options.usage?.inputTokens === undefined
+      ? {}
+      : { inputTokens: options.usage.inputTokens }),
+    ...(options.usage?.outputTokens === undefined
+      ? {}
+      : { outputTokens: options.usage.outputTokens }),
+    ...(options.usage?.reasoningTokens === undefined
+      ? {}
+      : { reasoningTokens: options.usage.reasoningTokens }),
+  };
+}
+
 export function logCompletionUsage(options: {
   payload: ProxyCompletionRequest;
   result: Pick<TransportResult, 'usage' | 'finishReason' | 'sources' | 'search' | 'research' | 'stepCount' | 'toolCallCount'>;
@@ -55,10 +114,16 @@ export function logCompletionUsage(options: {
     status,
   } = options;
   const usage = result.usage;
+  const quantitative = quantitativeCompletionMetadata({
+    payload,
+    operation,
+    usage,
+    finishReason: result.finishReason,
+  });
   console.log({
     event: 'completion_usage',
     status,
-    stage: inferStage(payload),
+    ...quantitative,
     providerId: payload.providerId,
     modelId: payload.modelId,
     authType,
@@ -82,14 +147,12 @@ export function logCompletionUsage(options: {
         }
       : {}),
     stream: Boolean(payload.stream),
-    toolsRequested: payload.request.tools ?? [],
     toolCallCount: result.toolCallCount ?? 0,
     sourceCount: countSources(result),
     searchProvider: result.search?.provider,
     searchQueryCount: result.search?.queryCount ?? 0,
     searchResultCount: result.search?.resultCount ?? 0,
     searchDurationMs: result.search?.durationMs,
-    searchError: result.search?.error,
     stepCount: result.stepCount ?? 1,
     ...(result.research
       ? {
@@ -102,11 +165,7 @@ export function logCompletionUsage(options: {
           researchEvidenceBytes: result.research.evidenceBytes,
         }
       : {}),
-    inputTokens: usage.inputTokens,
-    outputTokens: usage.outputTokens,
     totalTokens: usage.inputTokens + usage.outputTokens,
-    maxTokens: payload.request.maxTokens,
-    finishReason: result.finishReason,
     bodyChars,
     durationMs,
   });

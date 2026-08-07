@@ -11,7 +11,10 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { handleProxyRequest } from '../handler.js';
 import { VercelAITransport } from '../transports/vercel-ai.js';
-import { AI_BUDGETS } from '../budgets.js';
+import {
+  AI_INFRASTRUCTURE_LIMITS,
+  AI_STAGE_POLICY_V1,
+} from '../shared-ai-config.js';
 import * as rateLimit from '../rate-limit.js';
 import * as dnsResolve from '../dns-resolve.js';
 import { createRequest, defaultEnv } from './handler-test-utils.js';
@@ -397,6 +400,58 @@ describe('handleProxyRequest', () => {
       await expect(res.json()).resolves.toEqual({ error: 'Malformed payload' });
     });
 
+    it('validates and threads an explicit policy revision to the transport', async () => {
+      const completeSpy = vi.spyOn(VercelAITransport.prototype, 'complete');
+      const req = createRequest({
+        body: {
+          policyRevision: AI_STAGE_POLICY_V1.revision,
+          providerId: 'anthropic',
+          modelId: 'claude-sonnet',
+          request: { messages: [{ role: 'user', content: 'Hello' }] },
+        },
+      });
+
+      const res = await handleProxyRequest(req, defaultEnv);
+
+      expect(res.status).toBe(200);
+      expect(completeSpy).toHaveBeenCalledWith(expect.objectContaining({ policyRevision: 1 }));
+    });
+
+    it('accepts and threads explicit policy revision 2 to the transport', async () => {
+      const completeSpy = vi.spyOn(VercelAITransport.prototype, 'complete');
+      const req = createRequest({
+        body: {
+          policyRevision: 2,
+          providerId: 'anthropic',
+          modelId: 'claude-sonnet',
+          request: { messages: [{ role: 'user', content: 'Hello' }] },
+        },
+      });
+
+      const res = await handleProxyRequest(req, defaultEnv);
+
+      expect(res.status).toBe(200);
+      expect(completeSpy).toHaveBeenCalledWith(expect.objectContaining({ policyRevision: 2 }));
+    });
+
+    it('rejects an unknown explicit policy revision', async () => {
+      const completeSpy = vi.spyOn(VercelAITransport.prototype, 'complete');
+      const req = createRequest({
+        body: {
+          policyRevision: 999,
+          providerId: 'anthropic',
+          modelId: 'claude-sonnet',
+          request: { messages: [{ role: 'user', content: 'Hello' }] },
+        },
+      });
+
+      const res = await handleProxyRequest(req, defaultEnv);
+
+      expect(res.status).toBe(400);
+      await expect(res.json()).resolves.toEqual({ error: 'Malformed payload' });
+      expect(completeSpy).not.toHaveBeenCalled();
+    });
+
     it('rejects a malformed operation before DeviceGuard accounting or provider execution', async () => {
       const completeSpy = vi.spyOn(VercelAITransport.prototype, 'complete');
       const req = createRequest({
@@ -544,7 +599,7 @@ describe('handleProxyRequest', () => {
           'X-Auth-Type': 'byok',
           'X-BYOK-Key': 'key',
         },
-        body: 'x'.repeat(AI_BUDGETS.proxyRequestBodyMaxChars + 1),
+        body: 'x'.repeat(AI_INFRASTRUCTURE_LIMITS.proxyRequestBodyMaxChars + 1),
       });
 
       const res = await handleProxyRequest(req, defaultEnv);
@@ -555,7 +610,7 @@ describe('handleProxyRequest', () => {
       expect(warnSpy).toHaveBeenCalledWith(
         expect.objectContaining({
           event: 'completion_rejected',
-          bodyChars: AI_BUDGETS.proxyRequestBodyMaxChars + 1,
+          bodyChars: AI_INFRASTRUCTURE_LIMITS.proxyRequestBodyMaxChars + 1,
           error: 'Request body too large',
           status: 413,
         }),

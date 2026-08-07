@@ -13,7 +13,12 @@ import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import type { ZodSchema } from 'zod';
 import type { StructuredOutputContract } from '../../../../data/schema/structured-output-contract.js';
 import { parseLlmJsonObject } from '../llm-json.js';
-import { AI_BUDGETS } from '../budgets.js';
+import {
+  AI_INFRASTRUCTURE_LIMITS,
+  AI_STAGE_POLICY_V1,
+  resolveAIStagePolicyRevision,
+  resolveBuiltInSyntheticReasoningEffort,
+} from '../shared-ai-config.js';
 import {
   SyntheticSearchAdapter,
   SYNTHETIC_SEARCH_MAX_QUERY_CHARS,
@@ -36,12 +41,16 @@ import type {
 } from './types.js';
 import { runResearchAgent } from '../research-agent.js';
 
-const AI_SDK_MAX_RETRIES = 0;
-const AI_SDK_CALL_TIMEOUT_MS = AI_BUDGETS.requestTimeoutMs;
+const AI_SDK_MAX_RETRIES = AI_INFRASTRUCTURE_LIMITS.providerSdkMaxRetries;
+const AI_SDK_CALL_TIMEOUT_MS = AI_INFRASTRUCTURE_LIMITS.requestTimeoutMs;
+// Provider/model hard limit, separate from the request-carried product policy
+// ceiling. The default OpenAI BYOK model rejects max_output_tokens above this
+// value even when the active StudyForge policy allows a larger completion.
+const OPENAI_GPT_4O_MINI_MAX_OUTPUT_TOKENS = 16_384;
 // Search happens before the AI SDK call, so it needs its own abort guard.
 // Keep that guard aligned with the app/proxy request budget instead of a
 // short web-search-specific timeout.
-const SYNTHETIC_SEARCH_TIMEOUT_MS = AI_BUDGETS.requestTimeoutMs;
+const SYNTHETIC_SEARCH_TIMEOUT_MS = AI_INFRASTRUCTURE_LIMITS.requestTimeoutMs;
 // Applied uniformly to every provider's structured-generation call (not just
 // Synthetic) — the cause is worker-level latency/CPU limits (524s/upstream
 // read window, Worker CPU kill), not a Synthetic-specific quirk.
@@ -68,8 +77,12 @@ function compatStructuredOutputProviderOptions(
   options?: {
     contract?: StructuredOutputContract;
     builtInProvider?: boolean;
+    policyRevision?: TransportRequest['policyRevision'];
   },
-): Record<string, { strictJsonSchema: boolean; reasoningEffort?: 'low' }> | undefined {
+): Record<string, {
+  strictJsonSchema: boolean;
+  reasoningEffort?: 'low' | 'medium' | 'high';
+}> | undefined {
   if (NATIVE_SDK_PROVIDERS.has(providerId)) {
     return undefined;
   }
@@ -84,15 +97,27 @@ function compatStructuredOutputProviderOptions(
   // `.optional()`/`.passthrough()` fine. (OpenAI is the SDK whose strict mode
   // cannot tolerate those — but we never hit OpenAI on this code path, only
   // Synthetic.)
+  // Requests predating policy revisioning carry no field and are permanently
+  // interpreted as V1. Only an explicit revision is resolved through the
+  // registry; the mutable active alias must not reinterpret legacy bytes.
+  const requestedPolicy = options?.policyRevision === undefined
+    ? AI_STAGE_POLICY_V1
+    : resolveAIStagePolicyRevision(options.policyRevision);
+  if (!requestedPolicy) {
+    throw new TypeError('Unknown AI stage policy revision.');
+  }
+
+  const reasoningEffort = providerId === 'synthetic' && options?.builtInProvider
+    ? resolveBuiltInSyntheticReasoningEffort(
+        { contract: options.contract },
+        requestedPolicy,
+      )
+    : undefined;
+
   return {
     [providerId]: {
       strictJsonSchema: true,
-      ...(providerId === 'synthetic'
-        && options?.builtInProvider
-        && options.contract?.kind === 'analysis-plan-draft'
-        && options.contract.version === 2
-        ? { reasoningEffort: 'low' as const }
-        : {}),
+      ...(reasoningEffort ? { reasoningEffort } : {}),
     },
   };
 }
@@ -145,6 +170,16 @@ function getModel(
   }
 }
 
+function providerCompatibleMaxOutputTokens(
+  request: TransportRequest,
+): number | undefined {
+  if (request.maxTokens === undefined) return undefined;
+  if (request.providerId === 'openai' && request.modelId === 'gpt-4o-mini') {
+    return Math.min(request.maxTokens, OPENAI_GPT_4O_MINI_MAX_OUTPUT_TOKENS);
+  }
+  return request.maxTokens;
+}
+
 /**
  * Resolve the 'web_search' capability flag into the correct provider-specific
  * tool object. Each provider has its own SDK tool for web search:
@@ -193,9 +228,13 @@ function extractSources(
 }
 
 function mapUsage(usage: LanguageModelUsage) {
+  const reasoningTokens = usage.outputTokenDetails?.reasoningTokens;
   return {
     inputTokens: usage.inputTokens ?? 0,
     outputTokens: usage.outputTokens ?? 0,
+    ...(typeof reasoningTokens === 'number' && Number.isFinite(reasoningTokens)
+      ? { reasoningTokens }
+      : {}),
   };
 }
 
@@ -478,6 +517,7 @@ export class VercelAITransport implements Transport {
       providerOptions: compatStructuredOutputProviderOptions(request.providerId, {
         contract: options.contract,
         builtInProvider: request.builtInProvider,
+        policyRevision: request.policyRevision,
       }),
     });
   }
@@ -495,7 +535,7 @@ export class VercelAITransport implements Transport {
     const result = await generateText({
       model,
       messages: augmentedSearch.messages,
-      maxOutputTokens: request.maxTokens,
+      maxOutputTokens: providerCompatibleMaxOutputTokens(request),
       temperature: request.temperature,
       maxRetries: AI_SDK_MAX_RETRIES,
       timeout: { totalMs: AI_SDK_CALL_TIMEOUT_MS },
@@ -531,7 +571,7 @@ export class VercelAITransport implements Transport {
     const result = streamText({
       model,
       messages,
-      maxOutputTokens: request.maxTokens,
+      maxOutputTokens: providerCompatibleMaxOutputTokens(request),
       temperature: request.temperature,
       maxRetries: AI_SDK_MAX_RETRIES,
       timeout: { totalMs: AI_SDK_CALL_TIMEOUT_MS },
@@ -587,13 +627,14 @@ export class VercelAITransport implements Transport {
       model,
       messages,
       schema: zodSchema(schema),
-      maxOutputTokens: request.maxTokens,
+      maxOutputTokens: providerCompatibleMaxOutputTokens(request),
       temperature: request.temperature,
       maxRetries: AI_SDK_MAX_RETRIES,
       timeout: { totalMs: AI_SDK_CALL_TIMEOUT_MS },
       providerOptions: compatStructuredOutputProviderOptions(request.providerId, {
         contract,
         builtInProvider: request.builtInProvider,
+        policyRevision: request.policyRevision,
       }),
       experimental_repairText: async ({ text }) => {
         const repaired = parseLlmJsonObject(text);

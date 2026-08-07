@@ -16,7 +16,8 @@ type SharedUrlSafetyModule = {
 const sharedUrlSafetyModule = sharedUrlSafetyExports as SharedUrlSafetyModule;
 // Vitest and the wrangler/esbuild bundle see the shared classifiers as named exports;
 // local tsx dev (root package is CommonJS, worker is ESM) wraps them under default.
-// Mirror budgets.ts/llm-json.ts so the single shared URL-safety module works across all three.
+// Mirror shared-ai-config.ts/llm-json.ts so the single shared URL-safety module
+// works across all three.
 const resolvedClassifyUnsafeSourceUrl =
   sharedUrlSafetyModule.classifyUnsafeSourceUrl ??
   sharedUrlSafetyModule.default?.classifyUnsafeSourceUrl;

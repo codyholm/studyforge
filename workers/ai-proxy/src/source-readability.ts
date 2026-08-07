@@ -35,7 +35,8 @@ type SharedReadabilityModule = {
 const sharedReadabilityModule = sharedReadabilityExports as SharedReadabilityModule;
 // Vitest and the wrangler/esbuild bundle see the shared helpers as named exports;
 // local tsx dev (root package is CommonJS, worker is ESM) wraps them under default.
-// Mirror budgets.ts/llm-json.ts so the shared readability helpers work across all three.
+// Mirror shared-ai-config.ts/llm-json.ts so the shared readability helpers work
+// across all three.
 const resolvedClassifyReadableTextFailure =
   sharedReadabilityModule.classifyReadableTextFailure ??
   sharedReadabilityModule.default?.classifyReadableTextFailure;

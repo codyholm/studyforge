@@ -122,7 +122,6 @@ describe('buildCompletionErrorEvent', () => {
       stage: 'generation',
       provider_id: 'synthetic',
       model_id: 'MiniMax-M3',
-      upstream_host: 'api.synthetic.new',
       upstream_status: '504',
     });
     expect(event.contexts.completion_error).toMatchObject({
@@ -136,7 +135,7 @@ describe('buildCompletionErrorEvent', () => {
     expect(event.tags.request_id).toBeUndefined();
   });
 
-  it('caps request_id/failure_kind/stage/provider_id/model_id/source/upstream_host tag values at 64 chars', () => {
+  it('caps request_id/failure_kind/stage/provider_id/model_id/source tag values at 64 chars', () => {
     const oversized = 'x'.repeat(100);
     const event = buildCompletionErrorEvent(
       {
@@ -157,7 +156,7 @@ describe('buildCompletionErrorEvent', () => {
     expect(event.tags.provider_id).toBe(oversized.slice(0, 64));
     expect(event.tags.model_id).toBe(oversized.slice(0, 64));
     expect(event.tags.source).toBe('worker');
-    expect(event.tags.upstream_host).toBe(oversized.slice(0, 64));
+    expect(event.tags.upstream_host).toBeUndefined();
   });
 
   it('builds contexts.completion_error as an explicit content-safe bounded allowlist', () => {
@@ -168,14 +167,55 @@ describe('buildCompletionErrorEvent', () => {
         'errorName',
         'failureKind',
         'isRetryable',
-        'lastError',
-        'responseBodySnippet',
+        'retryAttempts',
         'statusCode',
+        'textChars',
         'type',
-        'upstreamUrlHost',
       ].sort(),
     );
     expect(event.contexts.completion_error.errorMessage).toBeUndefined();
+  });
+
+  it('adds only allowlisted quantitative policy and usage fields', () => {
+    const event = buildCompletionErrorEvent({
+      ...SUMMARY,
+      errorMessage: PRIVATE_PROMPT,
+      upstreamUrlHost: PRIVATE_SOURCE,
+      responseBodySnippet: PRIVATE_RESPONSE_BODY,
+    }, {
+      ...META,
+      quantitative: {
+        stage: 'generation',
+        effectivePolicyRevision: 2,
+        contractKind: 'quiz',
+        contractRevision: 1,
+        configuredCompletionTokenCeiling: 32_000,
+        requestedItemCount: 12,
+        operationAttempt: 0,
+        finishReason: 'length',
+        inputTokens: 123,
+        outputTokens: 32_000,
+        reasoningTokens: 456,
+      },
+    });
+
+    expect(event.contexts.completion_error).toMatchObject({
+      stage: 'generation',
+      effectivePolicyRevision: 2,
+      contractKind: 'quiz',
+      contractRevision: 1,
+      configuredCompletionTokenCeiling: 32_000,
+      requestedItemCount: 12,
+      operationAttempt: 0,
+      finishReason: 'length',
+      inputTokens: 123,
+      outputTokens: 32_000,
+      reasoningTokens: 456,
+    });
+    const serialized = JSON.stringify(event);
+    expect(serialized).not.toContain(PRIVATE_PROMPT);
+    expect(serialized).not.toContain(PRIVATE_SOURCE);
+    expect(serialized).not.toContain(PRIVATE_RESPONSE_BODY);
   });
 
   it('keeps legacy tags and contexts unchanged when operation context is omitted', () => {
@@ -189,7 +229,6 @@ describe('buildCompletionErrorEvent', () => {
         'request_id',
         'source',
         'stage',
-        'upstream_host',
         'upstream_status',
       ].sort(),
     );
@@ -220,7 +259,6 @@ describe('buildCompletionErrorEvent', () => {
         'request_id',
         'source',
         'stage',
-        'upstream_host',
         'upstream_status',
       ].sort(),
     );

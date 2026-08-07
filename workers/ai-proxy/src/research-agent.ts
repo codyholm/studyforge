@@ -29,7 +29,10 @@ import type {
   TransportRequest,
 } from './transports/types.js';
 import type { PreparedSourceSnapshot } from './source-readability.js';
+import { AI_INFRASTRUCTURE_LIMITS } from './shared-ai-config.js';
 
+// Worker agent-loop, source-fetch, and evidence-size hard limits remain
+// separate from the research stage's completion/reasoning policy.
 const MAX_SUCCESSFUL_SEARCHES = 3;
 const MAX_CANDIDATES = 15;
 const MAX_INSPECTED_CANDIDATES = 8;
@@ -418,9 +421,13 @@ function extractAllowedUserSourceIds(messages: TransportRequest['messages']): st
 }
 
 function mapUsage(usage: LanguageModelUsage) {
+  const reasoningTokens = usage.outputTokenDetails?.reasoningTokens;
   return {
     inputTokens: usage.inputTokens ?? 0,
     outputTokens: usage.outputTokens ?? 0,
+    ...(typeof reasoningTokens === 'number' && Number.isFinite(reasoningTokens)
+      ? { reasoningTokens }
+      : {}),
   };
 }
 
@@ -454,7 +461,7 @@ export async function runResearchAgent(
       .map((message) => ({ role: message.role, content: message.content })),
     maxOutputTokens: request.maxTokens,
     temperature: request.temperature,
-    maxRetries: 0,
+    maxRetries: AI_INFRASTRUCTURE_LIMITS.providerSdkMaxRetries,
     timeout: { totalMs: options.timeoutMs },
     stopWhen: stepCountIs(MAX_MODEL_STEPS),
     prepareStep: () => {

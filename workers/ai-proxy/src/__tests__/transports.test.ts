@@ -6,7 +6,11 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { AI_BUDGETS } from '../budgets.js';
+import {
+  AI_INFRASTRUCTURE_LIMITS,
+  AI_STAGE_POLICY_V1,
+  resolveAIStagePolicyRevision,
+} from '../shared-ai-config.js';
 import { UpstreamHttpError } from '../transports/errors.js';
 import type { TransportRequest } from '../transports/types.js';
 import {
@@ -27,7 +31,11 @@ vi.mock('ai', () => ({
     return {
       text: 'sdk response',
       usage: { inputTokens: 10, outputTokens: 20 },
-      totalUsage: { inputTokens: 15, outputTokens: 25 },
+      totalUsage: {
+        inputTokens: 15,
+        outputTokens: 25,
+        outputTokenDetails: { reasoningTokens: 7 },
+      },
       finishReason: 'stop',
       toolCalls,
       steps: [{ toolCalls }],
@@ -131,7 +139,7 @@ describe('VercelAITransport', () => {
       const result = await transport.complete(createRequest());
 
       expect(result.content).toBe('sdk response');
-      expect(result.usage).toEqual({ inputTokens: 15, outputTokens: 25 });
+      expect(result.usage).toEqual({ inputTokens: 15, outputTokens: 25, reasoningTokens: 7 });
       expect(result.finishReason).toBe('stop');
     });
 
@@ -151,6 +159,37 @@ describe('VercelAITransport', () => {
       const { createOpenAI } = await import('@ai-sdk/openai');
       await transport.complete(createRequest({ providerId: 'openai' }));
       expect(createOpenAI).toHaveBeenCalledWith({ apiKey: 'test-key' });
+    });
+
+    it('caps the active policy ceiling at the default OpenAI model hard limit', async () => {
+      const { generateObject, generateText, streamText } = await import('ai');
+      const { z } = await import('zod');
+      const activePolicy = resolveAIStagePolicyRevision(2);
+      if (!activePolicy) throw new Error('Expected policy revision 2');
+      const request = createRequest({
+        providerId: 'openai',
+        modelId: 'gpt-4o-mini',
+        policyRevision: 2,
+        maxTokens: activePolicy.stages.section.completionTokenCeiling,
+      });
+
+      await transport.complete(request);
+      expect(generateText).toHaveBeenLastCalledWith(expect.objectContaining({
+        maxOutputTokens: 16_384,
+      }));
+
+      for await (const _chunk of transport.stream(request)) {
+        // Exhaust the stream so the transport completes its normal lifecycle.
+      }
+      expect(streamText).toHaveBeenLastCalledWith(expect.objectContaining({
+        maxOutputTokens: 16_384,
+      }));
+
+      await transport.generateStructured!(request, z.object({ title: z.string() }));
+      expect(generateObject).toHaveBeenLastCalledWith(expect.objectContaining({
+        maxOutputTokens: 16_384,
+        providerOptions: undefined,
+      }));
     });
 
     it('uses OpenAI-compatible defaults for unknown providers', async () => {
@@ -447,7 +486,7 @@ describe('VercelAITransport', () => {
         tools: ['web_search'],
       }));
 
-      await vi.advanceTimersByTimeAsync(AI_BUDGETS.requestTimeoutMs);
+      await vi.advanceTimersByTimeAsync(AI_INFRASTRUCTURE_LIMITS.requestTimeoutMs);
       const result = await completion;
 
       expect(result.content).toBe('sdk response');
@@ -576,8 +615,8 @@ describe('VercelAITransport', () => {
 
       expect(generateObject).toHaveBeenCalledWith(
         expect.objectContaining({
-          maxRetries: 0,
-          timeout: { totalMs: AI_BUDGETS.requestTimeoutMs },
+          maxRetries: AI_INFRASTRUCTURE_LIMITS.providerSdkMaxRetries,
+          timeout: { totalMs: AI_INFRASTRUCTURE_LIMITS.requestTimeoutMs },
         }),
       );
     });
@@ -591,7 +630,7 @@ describe('VercelAITransport', () => {
         createRequest({
           providerId: 'synthetic',
           modelId: 'hf:moonshotai/Kimi-K2.6',
-          maxTokens: AI_BUDGETS.generationMaxTokens,
+          maxTokens: AI_STAGE_POLICY_V1.stages.legacyWholeCourse.completionTokenCeiling,
         }),
         schema,
       );
@@ -600,9 +639,9 @@ describe('VercelAITransport', () => {
       expect(generateObject).toHaveBeenCalledWith(
         expect.objectContaining({
           schema,
-          maxOutputTokens: AI_BUDGETS.generationMaxTokens,
-          maxRetries: 0,
-          timeout: { totalMs: AI_BUDGETS.requestTimeoutMs },
+          maxOutputTokens: AI_STAGE_POLICY_V1.stages.legacyWholeCourse.completionTokenCeiling,
+          maxRetries: AI_INFRASTRUCTURE_LIMITS.providerSdkMaxRetries,
+          timeout: { totalMs: AI_INFRASTRUCTURE_LIMITS.requestTimeoutMs },
         }),
       );
     });
@@ -616,7 +655,7 @@ describe('VercelAITransport', () => {
         createRequest({
           providerId: 'synthetic',
           modelId: 'hf:moonshotai/Kimi-K2.6',
-          maxTokens: AI_BUDGETS.generationMaxTokens,
+          maxTokens: AI_STAGE_POLICY_V1.stages.legacyWholeCourse.completionTokenCeiling,
         }),
         schema,
       );
@@ -632,13 +671,13 @@ describe('VercelAITransport', () => {
 
       const transformed = compatibleOptions.transformRequestBody?.({
         model: 'hf:moonshotai/Kimi-K2.6',
-        max_tokens: AI_BUDGETS.generationMaxTokens,
+        max_tokens: AI_STAGE_POLICY_V1.stages.legacyWholeCourse.completionTokenCeiling,
         response_format: { type: 'json_schema' },
       });
 
       expect(transformed).toEqual({
         model: 'hf:moonshotai/Kimi-K2.6',
-        max_completion_tokens: AI_BUDGETS.generationMaxTokens,
+        max_completion_tokens: AI_STAGE_POLICY_V1.stages.legacyWholeCourse.completionTokenCeiling,
         response_format: { type: 'json_schema' },
       });
     });
@@ -682,10 +721,48 @@ describe('VercelAITransport', () => {
       expect(anthropicCallArgs.providerOptions).toBeUndefined();
     });
 
-    it('adds low reasoning only to built-in Synthetic analysis v2', async () => {
+    it('uses revision-aware reasoning only for built-in Synthetic analysis v2', async () => {
       const { generateObject } = await import('ai');
       const { z } = await import('zod');
       const schema = z.object({ title: z.string() });
+
+      await transport.generateStructured!(
+        createRequest({
+          providerId: 'synthetic',
+          modelId: 'hf:zai-org/GLM-5.2',
+          builtInProvider: true,
+          policyRevision: AI_STAGE_POLICY_V1.revision,
+        }),
+        schema,
+        { kind: 'analysis-plan-draft', version: 2 },
+      );
+      expect(generateObject).toHaveBeenLastCalledWith(expect.objectContaining({
+        providerOptions: {
+          synthetic: {
+            strictJsonSchema: true,
+            reasoningEffort: 'low',
+          },
+        },
+      }));
+
+      await transport.generateStructured!(
+        createRequest({
+          providerId: 'synthetic',
+          modelId: 'hf:zai-org/GLM-5.2',
+          builtInProvider: true,
+          policyRevision: 2,
+        }),
+        schema,
+        { kind: 'analysis-plan-draft', version: 2 },
+      );
+      expect(generateObject).toHaveBeenLastCalledWith(expect.objectContaining({
+        providerOptions: {
+          synthetic: {
+            strictJsonSchema: true,
+            reasoningEffort: 'medium',
+          },
+        },
+      }));
 
       await transport.generateStructured!(
         createRequest({
@@ -710,6 +787,7 @@ describe('VercelAITransport', () => {
           providerId: 'synthetic',
           modelId: 'hf:zai-org/GLM-5.2',
           builtInProvider: false,
+          policyRevision: 2,
         }),
         schema,
         { kind: 'analysis-plan-draft', version: 2 },
@@ -829,14 +907,14 @@ describe('VercelAITransport', () => {
         createRequest({
           providerId: 'anthropic',
           modelId: 'claude-sonnet',
-          maxTokens: AI_BUDGETS.generationMaxTokens,
+          maxTokens: AI_STAGE_POLICY_V1.stages.legacyWholeCourse.completionTokenCeiling,
         }),
         schema,
       );
 
       expect(generateObject).toHaveBeenCalledWith(
         expect.objectContaining({
-          maxOutputTokens: AI_BUDGETS.generationMaxTokens,
+          maxOutputTokens: AI_STAGE_POLICY_V1.stages.legacyWholeCourse.completionTokenCeiling,
         }),
       );
     });

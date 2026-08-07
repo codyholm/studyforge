@@ -452,25 +452,23 @@ const LEGACY_COMPLETION_USAGE_KEYS = [
   'event',
   'status',
   'stage',
+  'effectivePolicyRevision',
   'providerId',
   'modelId',
   'authType',
   'requestId',
   'structured',
   'stream',
-  'toolsRequested',
   'toolCallCount',
   'sourceCount',
   'searchProvider',
   'searchQueryCount',
   'searchResultCount',
   'searchDurationMs',
-  'searchError',
   'stepCount',
   'inputTokens',
   'outputTokens',
   'totalTokens',
-  'maxTokens',
   'finishReason',
   'bodyChars',
   'durationMs',
@@ -586,7 +584,7 @@ describe('handleProxyRequest', () => {
         inputTokens: 10,
         outputTokens: 20,
         totalTokens: 30,
-        maxTokens: 32000,
+        effectivePolicyRevision: 1,
         finishReason: 'stop',
       });
       expect(Object.keys(payload).sort()).toEqual([...LEGACY_COMPLETION_USAGE_KEYS].sort());
@@ -865,6 +863,7 @@ describe('handleProxyRequest', () => {
         event: 'completion_usage',
         status: 200,
         stage: 'analysis',
+        effectivePolicyRevision: 1,
         providerId: 'synthetic',
         modelId: 'hf:moonshotai/Kimi-K2.6',
         authType: 'byok',
@@ -881,7 +880,6 @@ describe('handleProxyRequest', () => {
         inputTokens: 10,
         outputTokens: 20,
         totalTokens: 30,
-        maxTokens: 24,
         finishReason: 'stop',
       });
       expect(JSON.stringify(payload)).not.toContain('Say diagnostic ok.');
@@ -968,23 +966,16 @@ describe('handleProxyRequest', () => {
         providerId: 'anthropic',
         modelId: 'throw-structured',
         authType: 'byok',
-        structured: true,
         stream: false,
-        maxTokens: 1000,
+        effectivePolicyRevision: 1,
+        contractKind: 'course',
+        contractRevision: 1,
+        configuredCompletionTokenCeiling: 32_768,
         failureKind: 'sdk-api-call-error',
         errorName: 'AI_APICallError',
         statusCode: 504,
         code: 'gateway_timeout',
         isRetryable: true,
-        upstreamUrlHost: 'api.synthetic.new',
-        upstreamUrlPath: '/openai/v1/chat/completions',
-        upstreamResponseHeaders: {
-          'cf-ray': 'test-ray-123-SEA',
-          'content-type': 'application/json',
-          server: 'cloudflare',
-        },
-        responseBodySnippet: '{"error":"[redacted]"}',
-        errorMessage: 'upstream timed out',
       });
       expect(JSON.stringify(payload)).not.toContain('Generate secret prompt');
       expect(JSON.stringify(payload)).not.toContain('Private source title');
@@ -1030,7 +1021,6 @@ describe('handleProxyRequest', () => {
         modelId: 'throw-synthetic-search',
         errorName: 'WebSearchError',
         statusCode: 401,
-        responseBodySnippet: '{"error":"[redacted]"}',
       });
 
       const serializedPayload = JSON.stringify(payload);
@@ -1166,8 +1156,8 @@ describe('handleProxyRequest', () => {
       const logPayload = errorCall?.[0] as Record<string, unknown>;
       expect(JSON.stringify(logPayload)).not.toContain(secret);
       expect(logPayload.failureKind).toBe('sdk-api-call-error');
-      expect(logPayload.errorMessage).toEqual(expect.any(String));
-      expect(logPayload.responseBodySnippet).toBe('{"error":"[redacted]"}');
+      expect(logPayload).not.toHaveProperty('errorMessage');
+      expect(logPayload).not.toHaveProperty('responseBodySnippet');
       errorSpy.mockRestore();
     });
 
@@ -1198,20 +1188,11 @@ describe('handleProxyRequest', () => {
         retryAttempts: 3,
       });
 
-      const lastError = logPayload.lastError as Record<string, unknown>;
-      expect(lastError).toBeDefined();
-      expect(lastError).toMatchObject({
-        failureKind: 'sdk-api-call-error',
-        errorName: 'AI_APICallError',
-        statusCode: 529,
-      });
-      expect(lastError.responseBodySnippet).toBe('{"error":"[redacted]"}');
-      // The nested lastError never drills down further (one level only).
-      expect(lastError.lastError).toBeUndefined();
+      expect(logPayload).not.toHaveProperty('lastError');
       const serializedLog = JSON.stringify(logPayload);
       expect(serializedLog).not.toContain(telemetrySentinels.nested.providerKey);
-      expect(serializedLog).toContain(telemetrySentinels.nested.privateSource);
-      expect(serializedLog).toContain(telemetrySentinels.nested.privatePrompt);
+      expect(serializedLog).not.toContain(telemetrySentinels.nested.privateSource);
+      expect(serializedLog).not.toContain(telemetrySentinels.nested.privatePrompt);
       errorSpy.mockRestore();
     });
 
@@ -1463,7 +1444,6 @@ describe('handleProxyRequest', () => {
           stage: 'generation',
           provider_id: 'anthropic',
           model_id: 'throw-structured',
-          upstream_host: 'api.synthetic.new',
           upstream_status: '504',
         });
         expect(event.contexts.completion_error).toMatchObject({ statusCode: 504 });
@@ -1476,7 +1456,7 @@ describe('handleProxyRequest', () => {
         errorSpy.mockRestore();
       });
 
-      it('keeps private provider messages in Workers Logs but out of Sentry', async () => {
+      it('keeps private provider messages out of routine logs and Sentry', async () => {
         const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
         const fetchSpy = vi
           .spyOn(globalThis, 'fetch')
@@ -1514,8 +1494,8 @@ describe('handleProxyRequest', () => {
         });
         const serializedLog = JSON.stringify(logPayload);
         expect(serializedLog).not.toContain(telemetrySentinels.topLevel.providerKey);
-        expect(serializedLog).toContain(telemetrySentinels.topLevel.privateSource);
-        expect(serializedLog).toContain(telemetrySentinels.topLevel.privatePrompt);
+        expect(serializedLog).not.toContain(telemetrySentinels.topLevel.privateSource);
+        expect(serializedLog).not.toContain(telemetrySentinels.topLevel.privatePrompt);
 
         expect(fetchSpy).toHaveBeenCalledTimes(1);
         const [, init] = fetchSpy.mock.calls[0];
@@ -1535,13 +1515,16 @@ describe('handleProxyRequest', () => {
         expect(Object.keys(event.contexts.completion_error).sort()).toEqual(
           [
             'code',
+            'configuredCompletionTokenCeiling',
+            'contractKind',
+            'contractRevision',
+            'effectivePolicyRevision',
             'errorName',
             'failureKind',
             'isRetryable',
-            'responseBodySnippet',
+            'stage',
             'statusCode',
             'type',
-            'upstreamUrlHost',
           ].sort(),
         );
         expect(event.contexts.completion_error).toMatchObject({
@@ -1551,7 +1534,6 @@ describe('handleProxyRequest', () => {
           code: 'invalid_request',
           type: 'invalid_request_error',
           isRetryable: false,
-          upstreamUrlHost: 'api.synthetic.new',
         });
 
         fetchSpy.mockRestore();
@@ -1802,8 +1784,8 @@ describe('handleProxyRequest', () => {
         expect(completionLog).toMatchObject({
           requestId,
           failureKind: 'sdk-no-object-generated',
-          errorMessage: 'No object generated: response did not match schema',
         });
+        expect(completionLog).not.toHaveProperty('errorMessage');
         expect(JSON.stringify(completionLog)).not.toContain(rawOutput);
       });
 

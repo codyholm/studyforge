@@ -11,7 +11,8 @@ type SharedLlmJsonModule = {
 const sharedLlmJsonModule = sharedLlmJsonExports as SharedLlmJsonModule;
 // Vitest and the wrangler/esbuild bundle see the shared parser as a named export;
 // local tsx dev (root package is CommonJS, worker is ESM) wraps it under default.
-// Mirror budgets.ts so the single shared parseLlmJsonObject works across all three.
+// Mirror shared-ai-config.ts so the single shared parseLlmJsonObject works
+// across all three.
 const resolvedParseLlmJsonObject =
   sharedLlmJsonModule.parseLlmJsonObject ?? sharedLlmJsonModule.default?.parseLlmJsonObject;
 

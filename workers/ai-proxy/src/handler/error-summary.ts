@@ -1,5 +1,9 @@
 import { HEADER_VALUE_MAX_CHARS, boundErrorMessage, sanitizeJsonSnippet } from '../redaction.js';
-import { classifyCompletionFailure, type FailureKind } from '../completion-failure.js';
+import {
+  classifyCompletionFailure,
+  readCompletionFinishReason,
+  type FailureKind,
+} from '../completion-failure.js';
 import { captureCompletionError } from '../sentry.js';
 import type {
   AuthType,
@@ -8,7 +12,7 @@ import type {
   ProxyCompletionRequest,
   ProxyEnv,
 } from '../types.js';
-import { inferStage } from './logging.js';
+import { inferStage, quantitativeCompletionMetadata } from './logging.js';
 
 export interface CompletionErrorSummary {
   failureKind: FailureKind;
@@ -28,6 +32,10 @@ export interface CompletionErrorSummary {
   lastError?: CompletionErrorSummary;
   /** NoObjectGeneratedError only: length of the raw failed model output, never its content. */
   textChars?: number;
+  finishReason?: string;
+  inputTokens?: number;
+  outputTokens?: number;
+  reasoningTokens?: number;
 }
 
 type CompletionErrorTelemetryFields = Pick<
@@ -68,6 +76,25 @@ function recordField(source: Record<string, unknown> | undefined, key: string): 
 function numberField(source: Record<string, unknown> | undefined, key: string): number | undefined {
   const value = source?.[key];
   return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+function readUsageFields(...records: Array<Record<string, unknown> | undefined>): {
+  inputTokens?: number;
+  outputTokens?: number;
+  reasoningTokens?: number;
+} {
+  for (const record of records) {
+    const usage = recordField(record, 'usage') ?? recordField(record, 'totalUsage');
+    if (!usage) continue;
+    const outputDetails = recordField(usage, 'outputTokenDetails');
+    return {
+      inputTokens: numberField(usage, 'inputTokens'),
+      outputTokens: numberField(usage, 'outputTokens'),
+      reasoningTokens: numberField(usage, 'reasoningTokens')
+        ?? numberField(outputDetails, 'reasoningTokens'),
+    };
+  }
+  return {};
 }
 
 function booleanField(source: Record<string, unknown> | undefined, key: string): boolean | undefined {
@@ -199,11 +226,16 @@ function buildCompletionErrorSummary(error: unknown, allowDrillDown: boolean): C
       ?? stringField(data, 'responseBody')
       ?? stringField(cause, 'responseBody'),
     ),
+    finishReason: readCompletionFinishReason(error),
+    ...readUsageFields(record, cause),
   };
 
   // NoObjectGeneratedError.text is raw model output derived from source material:
   // record its LENGTH only, never any content (not even redacted content).
-  if (failureKind === 'sdk-no-object-generated' && typeof record?.text === 'string') {
+  if (
+    (failureKind === 'sdk-no-object-generated' || failureKind === 'output-length-exhaustion')
+    && typeof record?.text === 'string'
+  ) {
     summary.textChars = record.text.length;
   }
 
@@ -382,31 +414,32 @@ export function logCompletionError(options: {
   const providerId = scrub(options.payload.providerId);
   const modelId = scrub(options.payload.modelId);
   const requestId = options.requestId ? scrub(options.requestId) : undefined;
-  const toolsRequested = (options.payload.request.tools ?? []).map(scrub);
   const operation = options.operation
     ? scrubOperationSecrets(options.operation, secrets)
     : undefined;
   const schemaFailureCategory = summary.failureKind === 'schema-validation'
     || summary.failureKind === 'sdk-no-object-generated'
+    || summary.failureKind === 'output-length-exhaustion'
     ? summary.failureKind
     : undefined;
+  const quantitative = quantitativeCompletionMetadata({
+    payload: options.payload,
+    operation,
+    usage: {
+      inputTokens: summary.inputTokens,
+      outputTokens: summary.outputTokens,
+      reasoningTokens: summary.reasoningTokens,
+    },
+    finishReason: summary.finishReason,
+  });
   console.error({
     event: 'completion_error',
-    stage,
+    ...quantitative,
     providerId,
     modelId,
     authType: options.authType,
     requestId,
-    structured: Boolean(options.payload.structured || options.payload.structuredOutput),
-    ...((options.payload.structured || options.payload.structuredOutput)
-      ? {
-          structuredOutputKind: options.payload.structuredOutput?.kind ?? 'course',
-          structuredOutputVersion: options.payload.structuredOutput?.version ?? 1,
-        }
-      : {}),
     stream: Boolean(options.payload.stream),
-    toolsRequested,
-    maxTokens: options.payload.request.maxTokens,
     bodyChars: options.bodyChars,
     durationMs: options.durationMs,
     schemaFailureCategory,
@@ -421,7 +454,14 @@ export function logCompletionError(options: {
           operationAttempt: operation.attempt,
         }
       : {}),
-    ...completionErrorLogFields(summary),
+    failureKind: summary.failureKind,
+    errorName: summary.errorName,
+    statusCode: summary.statusCode,
+    code: summary.code,
+    type: summary.type,
+    isRetryable: summary.isRetryable,
+    retryAttempts: summary.retryAttempts,
+    textChars: summary.textChars,
   });
   // Deliver the same bounded, credential-scrubbed summary to Sentry, whose event
   // builder applies its own explicit allowlist. No-op when SENTRY_DSN is unset.
@@ -438,6 +478,7 @@ export function logCompletionError(options: {
         ?? (options.payload.structured ? 'course' : undefined),
       structuredOutputVersion: options.payload.structuredOutput?.version
         ?? (options.payload.structured ? 1 : undefined),
+      quantitative,
       ...(operation ? { operation } : {}),
     },
   });

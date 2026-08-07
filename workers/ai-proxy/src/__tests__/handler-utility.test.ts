@@ -9,7 +9,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { Buffer } from 'node:buffer';
 import { strToU8, zipSync } from 'fflate';
 import { handleProxyRequest } from '../handler.js';
-import { AI_BUDGETS } from '../budgets.js';
+import { AI_INFRASTRUCTURE_LIMITS } from '../shared-ai-config.js';
 import * as rateLimit from '../rate-limit.js';
 import * as dnsResolve from '../dns-resolve.js';
 import { createRequest, defaultEnv, readableWords } from './handler-test-utils.js';
@@ -428,7 +428,7 @@ describe('handleProxyRequest', () => {
       const req = createDiagnosticRequest({
         method: 'POST',
         path: '/v1/diag/echo',
-        body: 'x'.repeat(AI_BUDGETS.proxyRequestBodyMaxChars + 1),
+        body: 'x'.repeat(AI_INFRASTRUCTURE_LIMITS.proxyRequestBodyMaxChars + 1),
       });
 
       const res = await handleProxyRequest(req, defaultEnv);

@@ -11,6 +11,7 @@
  */
 
 export type FailureKind =
+  | 'output-length-exhaustion'
   | 'sdk-no-object-generated'
   | 'sdk-retry-error'
   | 'sdk-api-call-error'
@@ -29,6 +30,19 @@ function readErrorName(error: unknown): string | undefined {
     if (typeof name === 'string') {
       return name;
     }
+  }
+  return undefined;
+}
+
+export function readCompletionFinishReason(error: unknown): string | undefined {
+  if (typeof error !== 'object' || error === null) return undefined;
+  const record = error as Record<string, unknown>;
+  const direct = record.finishReason;
+  if (typeof direct === 'string') return direct.toLowerCase();
+  const cause = record.cause;
+  if (typeof cause === 'object' && cause !== null) {
+    const nested = (cause as Record<string, unknown>).finishReason;
+    if (typeof nested === 'string') return nested.toLowerCase();
   }
   return undefined;
 }
@@ -62,6 +76,9 @@ export function classifyCompletionFailure(error: unknown): FailureKind {
   const name = readErrorName(error);
 
   if (name === 'AI_NoObjectGeneratedError') {
+    if (readCompletionFinishReason(error) === 'length') {
+      return 'output-length-exhaustion';
+    }
     return 'sdk-no-object-generated';
   }
   if (name === 'AI_RetryError') {

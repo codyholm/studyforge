@@ -116,12 +116,20 @@ redirect, DNS, MIME, size, readability, timeout, and subrequest protections as
 source verification. Only successful inspected excerpts enter the evidence
 bundle; search-only or failed candidates cannot appear in the final report.
 
-AI generation budgets are shared from `../../constants/ai-budgets.ts`. Current
-structured output limits are research 32k, analysis 32k, section 8k,
-flashcards 4k, core quiz 6k, extra quiz 8k, and legacy course 32,768 output
-tokens. The Worker still enforces the 200k request-body guard and provider-call
-deadline; the app additionally caps v2 milestone prompts at 65,536 UTF-8 bytes
-with at most 40 KiB of evidence and extra-quiz section projections at 32 KiB.
+AI completion, reasoning, batching, and milestone execution policy is shared
+from `../../constants/ai-stage-policy.ts`. Revision 1 preserves the historical
+initial compatibility policy: research 32k, analysis 12k, section 8k,
+flashcards 4k, core quiz 6k, and extra quiz 8k output tokens. Revision 2 is the
+active product policy: those six stages each have a 32k output-token ceiling;
+for compatible built-in Synthetic requests, analysis, section, flashcards,
+core quiz, and extra quiz use medium reasoning, while research retains
+provider-default reasoning. BYOK/native provider requests omit that
+Synthetic-specific option. The 32,768 whole-course limit remains explicitly
+legacy-only; live sliced generation does not consume it.
+Infrastructure limits are separate in `../../constants/ai-infrastructure-limits.ts`,
+including the 350k completion request-body guard and provider-call deadline.
+The app additionally caps v2 milestone prompts at 65,536 UTF-8 bytes with at
+most 40 KiB of evidence and extra-quiz section projections at 32 KiB.
 
 ## Request auth model and BYOK header scope
 
@@ -338,7 +346,7 @@ Both endpoints accept the StudyForge proxy payload and return normalized content
 
 `POST /v1/complete` accepts legacy unstructured calls, legacy
 `structured: true` course-v1 calls, and the closed descriptor catalog:
-`research-report-draft@1`, `analysis-plan-draft@1`,
+`research-report-draft@1`, `analysis-plan-draft@1`, `analysis-plan-draft@2`,
 `generation-section-draft@2`, `generation-flashcards-draft@2`,
 `generation-quiz-draft@2`, and `extra-quiz-draft@1`. Descriptor bounds include
 the section type and exact requested batch count; invalid or stage-incompatible

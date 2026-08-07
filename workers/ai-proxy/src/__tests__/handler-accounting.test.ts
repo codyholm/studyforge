@@ -115,6 +115,20 @@ vi.mock('../transports/vercel-ai.js', () => ({
       };
     }
     async generateStructured(request: { modelId: string }, schema: { parse(value: unknown): unknown }) {
+      if (request.modelId === 'throw-length-exhaustion') {
+        const error = new Error('No object generated after reaching the output limit');
+        error.name = 'AI_NoObjectGeneratedError';
+        Object.assign(error, {
+          finishReason: 'length',
+          usage: {
+            inputTokens: 123,
+            outputTokens: 32_000,
+            outputTokenDetails: { reasoningTokens: 456 },
+          },
+          text: 'PRIVATE_PARTIAL_OUTPUT_MUST_NOT_CROSS_THE_WIRE',
+        });
+        throw error;
+      }
       if (request.modelId === 'throw-structured') {
         const error = new Error('upstream timed out');
         error.name = 'AI_APICallError';
@@ -339,6 +353,7 @@ async function useRealGenerationAccountingGate(
   const actual = await vi.importActual<typeof import('../rate-limit.js')>('../rate-limit.js');
   vi.mocked(rateLimit.beginGenerationOperation).mockImplementation(actual.beginGenerationOperation);
   vi.mocked(rateLimit.completeGenerationOperation).mockImplementation(actual.completeGenerationOperation);
+  generationAccounting.seal.mockImplementation(actual.sealGenerationManifest);
   return { ...defaultEnv, ...envOverrides, DEVICE_GUARD: createFakeDeviceGuard() };
 }
 
@@ -358,6 +373,40 @@ async function versionedSha256(value: string): Promise<string> {
     byte.toString(16).padStart(2, '0'),
   ).join('');
   return `sha256:${hex}`;
+}
+
+const ACCOUNTING_PRIVATE_SENTINELS = [
+  'PRIVATE_ACCOUNTING_ERROR_MESSAGE',
+  'https://private.example.test/completions',
+  'PRIVATE_ACCOUNTING_RESPONSE_HEADER',
+  'PRIVATE_ACCOUNTING_RESPONSE_BODY',
+  'private-accounting-device-id',
+] as const;
+
+function hostileAccountingError(): Error {
+  const error = new Error(ACCOUNTING_PRIVATE_SENTINELS[0]);
+  error.name = 'AI_APICallError';
+  Object.assign(error, {
+    statusCode: 500,
+    code: 'PRIVATE_ACCOUNTING_CODE',
+    type: 'PRIVATE_ACCOUNTING_TYPE',
+    url: ACCOUNTING_PRIVATE_SENTINELS[1],
+    responseHeaders: {
+      authorization: ACCOUNTING_PRIVATE_SENTINELS[2],
+    },
+    responseBody: ACCOUNTING_PRIVATE_SENTINELS[3],
+    deviceId: ACCOUNTING_PRIVATE_SENTINELS[4],
+  });
+  return error;
+}
+
+function expectAccountingLogIsContentFree(payload: unknown): void {
+  const serialized = JSON.stringify(payload);
+  for (const sentinel of ACCOUNTING_PRIVATE_SENTINELS) {
+    expect(serialized).not.toContain(sentinel);
+  }
+  expect(serialized).not.toContain('PRIVATE_ACCOUNTING_CODE');
+  expect(serialized).not.toContain('PRIVATE_ACCOUNTING_TYPE');
 }
 
 describe('handleProxyRequest', () => {
@@ -601,10 +650,10 @@ describe('handleProxyRequest', () => {
       expectNoAdmissionOrProviderWork();
     });
 
-    it('retains request correlation without logging the raw device ID when sealing fails', async () => {
-      const rawDeviceId = 'private-device-seal-sentinel';
+    it('retains only allowlisted accounting fields when sealing fails', async () => {
+      const rawDeviceId = ACCOUNTING_PRIVATE_SENTINELS[4];
       const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
-      generationAccounting.seal.mockRejectedValueOnce(new Error('seal RPC failed'));
+      generationAccounting.seal.mockRejectedValueOnce(hostileAccountingError());
       const req = createRequest({
         path: '/v1/generation/seal',
         headers: {
@@ -630,9 +679,14 @@ describe('handleProxyRequest', () => {
       expect(sealErrorCalls[0][0]).toMatchObject({
         event: 'generation_seal_accounting_error',
         requestId,
+        failureKind: 'sdk-api-call-error',
       });
-      expect(sealErrorCalls[0][0]).not.toHaveProperty('deviceId');
-      expect(JSON.stringify(sealErrorCalls[0][0])).not.toContain(rawDeviceId);
+      expect(Object.keys(sealErrorCalls[0][0] as Record<string, unknown>).sort()).toEqual([
+        'event',
+        'failureKind',
+        'requestId',
+      ]);
+      expectAccountingLogIsContentFree(sealErrorCalls[0][0]);
       expect(providers.resolveProviderRoute).not.toHaveBeenCalled();
     });
   });
@@ -649,6 +703,99 @@ describe('handleProxyRequest', () => {
   // which device-guard-do.test.ts's unit-level coverage cannot substitute
   // for at the handler-integration layer.
   describe('idempotency replay', () => {
+    it('caches and exactly replays policy-2 output-length exhaustion', async () => {
+      const env = await useRealGenerationAccountingGate();
+      const requestId = 'idem-length-exhaustion';
+      const generationId = 'generation.length-exhaustion-replay';
+      const manifestHash = 'a'.repeat(64);
+      const milestoneId = 'milestone:length-exhaustion';
+      const milestoneIds = ['outline', milestoneId, 'finalize'];
+      const planningRequestId = `${requestId}:planning`;
+      const planning = await handleProxyRequest(createRequest({
+        headers: { 'X-Request-ID': planningRequestId },
+        body: {
+          stage: 'analysis',
+          policyRevision: 2,
+          providerId: 'anthropic',
+          modelId: 'claude-sonnet',
+          request: { messages: [{ role: 'user', content: 'Plan the generation.' }] },
+          operation: {
+            phase: 'planning' as const,
+            generationId,
+            requestId: planningRequestId,
+            planningOrdinal: 0,
+            attempt: 0,
+            maxAttempts: 2,
+          },
+        },
+      }), env);
+      expect(planning.status).toBe(200);
+      const seal = await handleProxyRequest(createRequest({
+        path: '/v1/generation/seal',
+        headers: {
+          Authorization: 'Bearer app-secret',
+          'X-Request-ID': `${requestId}:seal`,
+        },
+        body: {
+          generationId,
+          requestId: `${requestId}:seal`,
+          manifestHash,
+          milestoneIds,
+          milestoneCount: milestoneIds.length,
+          maxAttempts: 3,
+        },
+      }), { ...env, APP_SECRET: 'app-secret' });
+      expect(seal.status).toBe(200);
+      const transportSpy = vi.spyOn(VercelAITransport.prototype, 'generateStructured');
+      const requestOptions = {
+        headers: { 'X-Request-ID': requestId },
+        body: {
+          stage: 'generation',
+          policyRevision: 2,
+          providerId: 'anthropic',
+          modelId: 'throw-length-exhaustion',
+          request: {
+            messages: [{ role: 'user', content: 'PRIVATE_PROMPT_MUST_NOT_CROSS_THE_WIRE' }],
+            maxTokens: 32_000,
+          },
+          structuredOutput: {
+            kind: 'generation-section-draft',
+            version: 2,
+            sectionType: 'overview',
+          },
+          operation: {
+            phase: 'milestone' as const,
+            generationId,
+            requestId,
+            manifestHash,
+            milestoneId,
+            milestoneOrdinal: 1,
+            milestoneCount: milestoneIds.length,
+            attempt: 0,
+            maxAttempts: 3,
+          },
+        },
+      };
+
+      const first = await handleProxyRequest(createRequest(requestOptions), env);
+      const firstBody = await first.json();
+      const replay = await handleProxyRequest(createRequest(requestOptions), env);
+      const replayBody = await replay.json();
+
+      expect(first.status).toBe(200);
+      expect(replay.status).toBe(200);
+      expect(replayBody).toEqual(firstBody);
+      expect(firstBody).toEqual({
+        content: '',
+        usage: { inputTokens: 123, outputTokens: 32_000, reasoningTokens: 456 },
+        finishReason: 'length',
+        failureKind: 'output-length-exhaustion',
+      });
+      expect(JSON.stringify(firstBody)).not.toContain('PRIVATE_');
+      expect(transportSpy).toHaveBeenCalledTimes(1);
+      expect(rateLimit.beginGenerationOperation).toHaveBeenCalledTimes(3);
+      expect(rateLimit.beginRequest).not.toHaveBeenCalled();
+    });
     function completionBody(modelId = 'claude-sonnet') {
       return {
         providerId: 'anthropic',
@@ -892,7 +1039,8 @@ describe('handleProxyRequest', () => {
         && (payload as Record<string, unknown>).event === 'completion_finalize_error',
       );
       expect(finalizeErrorCalls).toHaveLength(1);
-      expect(finalizeErrorCalls[0][0]).toMatchObject({ deviceId: 'test-device', outcome: 'success' });
+      expect(finalizeErrorCalls[0][0]).toMatchObject({ outcome: 'success' });
+      expect(finalizeErrorCalls[0][0]).not.toHaveProperty('deviceId');
 
       // The finalize never landed, so the slot is still held — a different
       // (no-requestId) concurrent request for the same device is genuinely
@@ -910,6 +1058,107 @@ describe('handleProxyRequest', () => {
   // longer free to retry.
   // -----------------------------------------------------------------------
   describe('attempt accounting', () => {
+    it('logs only allowlisted quantitative fields when generation admission accounting fails', async () => {
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      generationAccounting.begin.mockRejectedValueOnce(hostileAccountingError());
+      const requestId = 'request:generation-accounting-private-error';
+      const operation = {
+        phase: 'milestone' as const,
+        generationId: 'generation.accounting-private-error',
+        requestId,
+        manifestHash: 'a'.repeat(64),
+        milestoneId: 'study-1',
+        milestoneOrdinal: 1,
+        milestoneCount: 5,
+        attempt: 0,
+        maxAttempts: 3,
+      };
+
+      const res = await handleProxyRequest(createRequest({
+        headers: {
+          'X-Device-ID': ACCOUNTING_PRIVATE_SENTINELS[4],
+          'X-Request-ID': requestId,
+        },
+        body: {
+          stage: 'generation',
+          policyRevision: 2,
+          providerId: 'anthropic',
+          modelId: 'claude-sonnet',
+          request: {
+            messages: [{ role: 'user', content: 'PRIVATE_ACCOUNTING_PROMPT' }],
+            maxTokens: 32_000,
+          },
+          structuredOutput: {
+            kind: 'generation-section-draft',
+            version: 2,
+            sectionType: 'overview',
+          },
+          operation,
+        },
+      }), defaultEnv);
+
+      expect(res.status).toBe(500);
+      const [call] = errorSpy.mock.calls.filter(([payload]) =>
+        typeof payload === 'object'
+        && payload !== null
+        && (payload as Record<string, unknown>).event === 'generation_operation_accounting_error',
+      );
+      expect(call?.[0]).toEqual({
+        event: 'generation_operation_accounting_error',
+        stage: 'generation',
+        effectivePolicyRevision: 2,
+        contractKind: 'generation-section-draft',
+        contractRevision: 2,
+        configuredCompletionTokenCeiling: 32_000,
+        operationAttempt: 0,
+        authType: 'byok',
+        requestId,
+        failureKind: 'sdk-api-call-error',
+      });
+      expectAccountingLogIsContentFree(call?.[0]);
+      expect(JSON.stringify(call?.[0])).not.toContain('PRIVATE_ACCOUNTING_PROMPT');
+    });
+
+    it('logs only allowlisted quantitative fields when ordinary admission accounting fails', async () => {
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      vi.mocked(rateLimit.beginRequest).mockRejectedValueOnce(hostileAccountingError());
+      const requestId = 'request:attempt-accounting-private-error';
+
+      const res = await handleProxyRequest(createRequest({
+        headers: {
+          'X-Device-ID': ACCOUNTING_PRIVATE_SENTINELS[4],
+          'X-Request-ID': requestId,
+        },
+        body: {
+          stage: 'analysis',
+          policyRevision: 2,
+          providerId: 'anthropic',
+          modelId: 'claude-sonnet',
+          request: {
+            messages: [{ role: 'user', content: 'PRIVATE_ACCOUNTING_PROMPT' }],
+            maxTokens: 32_000,
+          },
+        },
+      }), defaultEnv);
+
+      expect(res.status).toBe(500);
+      const [call] = errorSpy.mock.calls.filter(([payload]) =>
+        typeof payload === 'object'
+        && payload !== null
+        && (payload as Record<string, unknown>).event === 'attempt_accounting_error',
+      );
+      expect(call?.[0]).toEqual({
+        event: 'attempt_accounting_error',
+        stage: 'analysis',
+        effectivePolicyRevision: 2,
+        authType: 'byok',
+        requestId,
+        failureKind: 'sdk-api-call-error',
+      });
+      expectAccountingLogIsContentFree(call?.[0]);
+      expect(JSON.stringify(call?.[0])).not.toContain('PRIVATE_ACCOUNTING_PROMPT');
+    });
+
     it('records an attempt for a FAILED structured completion', async () => {
       vi.spyOn(console, 'error').mockImplementation(() => {});
       vi.spyOn(console, 'log').mockImplementation(() => {});

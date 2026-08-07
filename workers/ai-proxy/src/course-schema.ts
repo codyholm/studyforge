@@ -12,8 +12,8 @@ type CourseSchemaModuleShape = {
 
 // Vitest and the wrangler/esbuild bundle see the shared schema as a named
 // export; local tsx dev (root package is CommonJS, worker is ESM) wraps it
-// under default. Mirror budgets.ts/llm-json.ts so the single shared schema
-// works across all three.
+// under default. Mirror shared-ai-config.ts/llm-json.ts so the single shared
+// schema works across all three.
 const sharedCourseSchemaModule = sharedCourseSchemaExports as CourseSchemaModuleShape;
 
 const resolvedGenerationCourseSchemaSchema =

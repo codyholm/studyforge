@@ -5,9 +5,9 @@ import {
 } from '../rate-limit.js';
 import type { AuthType, ProxyEnv } from '../types.js';
 import { json } from './http.js';
-import { AI_BUDGETS } from '../budgets.js';
+import { AI_INFRASTRUCTURE_LIMITS } from '../shared-ai-config.js';
 
-const MAX_BODY_CHARS = AI_BUDGETS.proxyRequestBodyMaxChars;
+const MAX_BODY_CHARS = AI_INFRASTRUCTURE_LIMITS.proxyRequestBodyMaxChars;
 
 function isAuthType(value: string | null): value is AuthType {
   return value === 'free' || value === 'credits' || value === 'byok';

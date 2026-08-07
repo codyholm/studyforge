@@ -12,6 +12,7 @@ import type {
 } from './device-guard-do.js';
 import type { StructuredOutputContract } from '../../../data/schema/structured-output-contract.js';
 import type { PreparedSourceSnapshot } from './source-readability.js';
+import type { AIStagePolicyRevision } from '../../../constants/ai-stage-policy.js';
 
 export type AuthType = 'free' | 'credits' | 'byok';
 
@@ -162,6 +163,7 @@ export function isKnownStage(value: unknown): value is KnownStage {
 
 export interface ProxyCompletionRequest {
   stage?: KnownStage;
+  policyRevision?: AIStagePolicyRevision;
   providerId: string;
   modelId: string;
   request: {
@@ -183,8 +185,10 @@ export interface ProxyCompletionResponse {
   usage: {
     inputTokens: number;
     outputTokens: number;
+    reasoningTokens?: number;
   };
   finishReason?: string;
+  failureKind?: 'output-length-exhaustion';
   sources?: Array<{ url: string; title?: string }>;
   stepCount?: number;
   toolCallCount?: number;

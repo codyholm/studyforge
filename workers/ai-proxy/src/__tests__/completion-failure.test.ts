@@ -27,6 +27,18 @@ describe('classifyCompletionFailure', () => {
     expect(classifyCompletionFailure(error)).toBe('sdk-no-object-generated');
   });
 
+  it('classifies a length-finished no-object result as output-length-exhaustion', () => {
+    const error = new NoObjectGeneratedError({
+      message: 'no object generated',
+      cause: new Error('truncated json'),
+      text: 'private partial output',
+      response: {} as never,
+      usage: { inputTokens: 12, outputTokens: 32_000 } as never,
+      finishReason: 'length',
+    });
+    expect(classifyCompletionFailure(error)).toBe('output-length-exhaustion');
+  });
+
   it('classifies a real AI_RetryError as sdk-retry-error (checked before api-call)', () => {
     const inner = new APICallError({
       message: 'attempt failed',

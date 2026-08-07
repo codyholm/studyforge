@@ -9,6 +9,7 @@ import {
   type WebSearchResult,
 } from './types.js';
 
+// Provider request/response safety bounds, not AI completion policy.
 export const SYNTHETIC_SEARCH_MAX_RESULTS = 8;
 export const SYNTHETIC_SEARCH_MAX_QUERY_CHARS = 500;
 export const SYNTHETIC_SEARCH_MAX_SNIPPET_CHARS = 700;

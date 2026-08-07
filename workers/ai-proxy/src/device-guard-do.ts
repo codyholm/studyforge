@@ -335,7 +335,7 @@ export function physicalDigestMatches(
     && storedHash === legacyCompatibilityHash;
 }
 
-// Server policy — worker-local, not shared with the mobile app's AI_BUDGETS.
+// Server enforcement range — worker-local infrastructure, not generation policy.
 export const RATE_LIMITS_PER_HOUR = {
   generation: { free: 1, credits: 10, byok: 30 },
   sourceVerification: { free: 10, credits: 60, byok: 120 },

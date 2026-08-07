@@ -35,7 +35,10 @@ import type {
   SourceVerifyRequest,
 } from './types.js';
 import { isKnownStage } from './types.js';
-import { AI_BUDGETS } from './budgets.js';
+import {
+  AI_INFRASTRUCTURE_LIMITS,
+  resolveAIStagePolicyRevision,
+} from './shared-ai-config.js';
 import { concatChunks, readBoundedStream } from './bounded-reader.js';
 import { scrapeReadableSourceUrl, verifySourceUrls } from './source-utils.js';
 import { extractDocxText } from './parsers/docx.js';
@@ -66,15 +69,18 @@ import {
   logSourceUtilityError,
   logSourceScrapeUsage,
   logSourceScrapeRejection,
+  quantitativeCompletionMetadata,
 } from './handler/logging.js';
 
 export type { CompletionErrorSummary } from './handler/error-summary.js';
 export { stripByokKey } from './handler/auth.js';
 
-const MAX_BODY_CHARS = AI_BUDGETS.proxyRequestBodyMaxChars;
+const MAX_BODY_CHARS = AI_INFRASTRUCTURE_LIMITS.proxyRequestBodyMaxChars;
+// Worker-only parsing, fetch, and security ceilings. These fail-closed
+// infrastructure bounds do not describe model output quality or breadth.
 const MAX_BASE64_CHARS = 14_000_000;
 const MAX_FETCHED_RESPONSE_BYTES = 2 * 1024 * 1024;
-const MAX_SOURCE_VERIFY_SOURCES = 25;
+const MAX_SOURCE_VERIFY_SOURCES = AI_INFRASTRUCTURE_LIMITS.maxVerificationUrls;
 const MAX_SOURCE_VERIFY_BODY_BYTES = 64 * 1024;
 const MAX_SCRAPE_BODY_BYTES = 16 * 1024;
 const MAX_GENERATION_SEAL_BODY_BYTES = 64 * 1024;
@@ -169,6 +175,13 @@ function normalizePayload(value: unknown): ProxyCompletionRequest | null {
   }
 
   if (!Array.isArray(payload.request.messages)) {
+    return null;
+  }
+
+  if (
+    Object.prototype.hasOwnProperty.call(payload, 'policyRevision')
+    && resolveAIStagePolicyRevision(payload.policyRevision) === null
+  ) {
     return null;
   }
 
@@ -353,6 +366,9 @@ function toTransportRequest(
 ): TransportRequest {
   return {
     providerId: providerRoute.providerId,
+    ...(payload.policyRevision !== undefined
+      ? { policyRevision: payload.policyRevision }
+      : {}),
     apiKey: providerRoute.apiKey,
     modelId: payload.modelId,
     baseURL: providerRoute.baseURL,
@@ -544,6 +560,10 @@ function logCompletionAttempt(context: RequestContext, outcome: AttemptOutcome):
   });
 }
 
+function accountingFailureClassification(error: unknown): { failureKind: string } {
+  return { failureKind: summarizeCompletionError(error).failureKind };
+}
+
 // completeRequest's RPC leg must never corrupt the
 // client-visible outcome. Today, completeRequestOnce sets its one-shot
 // guard BEFORE this RPC resolves — any rejection propagates the throw into
@@ -573,10 +593,9 @@ async function finalizeCompleteRequestResilient(
     } catch (error) {
       console.error({
         event: 'completion_finalize_error',
-        deviceId,
         requestId: logMeta.requestId,
         outcome: logMeta.outcome,
-        ...summarizeCompletionError(error),
+        failureKind: summarizeCompletionError(error).failureKind,
       });
     }
   }
@@ -600,7 +619,7 @@ async function finalizeGenerationOperationResilient(
         event: 'generation_operation_finalize_error',
         requestId: logMeta.requestId,
         outcome: logMeta.outcome,
-        ...summarizeCompletionError(error),
+        failureKind: summarizeCompletionError(error).failureKind,
       });
     }
   }
@@ -797,7 +816,7 @@ async function handleGenerationSeal(
     console.error({
       event: 'generation_seal_accounting_error',
       requestId: context.requestId,
-      ...summarizeCompletionError(error),
+      ...accountingFailureClassification(error),
     });
     return json(500, { error: 'Generation manifest accounting failed' });
   }
@@ -1298,9 +1317,10 @@ export async function handleProxyRequest(
     } catch (error) {
       console.error({
         event: 'generation_operation_accounting_error',
+        ...quantitativeCompletionMetadata({ payload, operation }),
         authType,
         requestId,
-        ...summarizeCompletionError(error),
+        ...accountingFailureClassification(error),
       });
       return json(500, { error: 'Generation operation accounting failed' });
     }
@@ -1331,9 +1351,10 @@ export async function handleProxyRequest(
     } catch (error) {
       console.error({
         event: 'attempt_accounting_error',
+        ...quantitativeCompletionMetadata({ payload }),
         authType,
         requestId,
-        ...summarizeCompletionError(error),
+        ...accountingFailureClassification(error),
       });
       return json(500, { error: 'Rate limit accounting failed' });
     }
@@ -1508,7 +1529,7 @@ export async function handleProxyRequest(
       const result = await transport.runResearch(transportReq, {
         internalSearchKey,
         internalSearchBaseURL: env.SYNTHETIC_BASE_URL ?? 'https://api.synthetic.new/openai/v1',
-        timeoutMs: AI_BUDGETS.requestTimeoutMs,
+        timeoutMs: AI_INFRASTRUCTURE_LIMITS.requestTimeoutMs,
         contract: structuredContract,
       });
       responseMetadata = result;
@@ -1659,11 +1680,29 @@ export async function handleProxyRequest(
 
     return json(200, responsePayload);
   } catch (error) {
+    const recoverySummary = summarizeCompletionError(error);
+    const isReplayableLengthExhaustion = !payload.stream
+      && payload.policyRevision === 2
+      && recoverySummary.failureKind === 'output-length-exhaustion';
+    const recoveryPayload: ProxyCompletionResponse | undefined = isReplayableLengthExhaustion
+      ? {
+          content: '',
+          usage: {
+            inputTokens: recoverySummary.inputTokens ?? 0,
+            outputTokens: recoverySummary.outputTokens ?? 0,
+            ...(recoverySummary.reasoningTokens === undefined
+              ? {}
+              : { reasoningTokens: recoverySummary.reasoningTokens }),
+          },
+          finishReason: 'length',
+          failureKind: 'output-length-exhaustion',
+        }
+      : undefined;
     // The attempt was counted up front (beginRequest); mark it a failure so
     // the failed-but-expensive call is no longer free/invisible to
     // accounting. No-op if the success path already marked it (post-success
     // throw).
-    await completeRequestOnce('failure');
+    await completeRequestOnce('failure', recoveryPayload);
 
     if (captureMeta) {
       captureDebugOutcome({
@@ -1688,6 +1727,9 @@ export async function handleProxyRequest(
       ctx,
       secrets: captureSecrets,
     });
+    if (recoveryPayload) {
+      return json(200, recoveryPayload);
+    }
     return json(500, completionErrorPayload(summary, Boolean(context.adminBypass), requestId));
   } finally {
     // Defensive safety net for the non-streaming path: completeRequestOnce is

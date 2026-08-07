@@ -5,6 +5,7 @@ import {
   createResearchOperationState,
   runResearchAgent,
 } from '../research-agent.js';
+import { AI_INFRASTRUCTURE_LIMITS } from '../shared-ai-config.js';
 
 const generateTextMock = vi.hoisted(() => vi.fn());
 vi.mock('ai', () => ({
@@ -243,6 +244,7 @@ describe('research operation state', () => {
     });
 
     expect(generateTextMock).toHaveBeenCalledWith(expect.objectContaining({
+      maxRetries: AI_INFRASTRUCTURE_LIMITS.providerSdkMaxRetries,
       stopWhen: { count: 6 },
       output: expect.anything(),
       tools: expect.objectContaining({ search_web: expect.anything(), inspect_sources: expect.anything() }),

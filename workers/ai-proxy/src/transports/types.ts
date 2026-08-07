@@ -1,4 +1,5 @@
 import type { ZodSchema } from 'zod';
+import type { AIStagePolicyRevision } from '../../../../constants/ai-stage-policy.js';
 import type { StructuredOutputContract } from '../../../../data/schema/structured-output-contract.js';
 
 export interface TransportMessage {
@@ -9,6 +10,7 @@ export interface TransportMessage {
 export interface TransportUsage {
   inputTokens: number;
   outputTokens: number;
+  reasoningTokens?: number;
 }
 
 export interface TransportSearchMetadata {
@@ -36,6 +38,7 @@ export interface ResearchAgentOptions {
 
 export interface TransportRequest {
   providerId: string;
+  policyRevision?: AIStagePolicyRevision;
   apiKey: string;
   modelId: string;
   baseURL: string;
