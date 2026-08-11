@@ -3,12 +3,21 @@
   "version": "0.1.0",
   "private": true,
   "license": "UNLICENSED",
+  "engines": {
+    "node": "^22 || ^24"
+  },
   "workspaces": [
     "packages/*",
     "services/*"
   ],
   "scripts": {
     "build": "npm run build --workspaces --if-present",
+    "lint": "eslint packages services --max-warnings=0",
     "test": "npm run test --workspaces --if-present"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "eslint": "^10.8.1",
+    "typescript-eslint": "^8.67.0"
   }
 }
