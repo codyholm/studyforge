@@ -1,0 +1,12 @@
+node_modules/
+dist/
+coverage/
+.env
+.env.*
+.dev.vars
+.wrangler/
+services/generation-worker/.dev.vars*
+!services/generation-worker/.dev.vars.example
+services/generation-worker/.wrangler/
+services/generation-worker/worker-configuration.d.ts
+services/generation-worker/wrangler.toml

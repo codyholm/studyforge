@@ -1,0 +1,26 @@
+name = "studyforge-ai-proxy"
+main = "src/index.ts"
+compatibility_date = "2026-02-26"
+workers_dev = true
+
+[observability]
+enabled = true
+head_sampling_rate = 1
+
+[[durable_objects.bindings]]
+name = "DEVICE_GUARD"
+class_name = "DeviceGuardDO"
+
+[[queues.producers]]
+binding = "AI_DEBUG_LOG_QUEUE"
+queue = "studyforge-ai-debug-logs"
+
+[[queues.consumers]]
+queue = "studyforge-ai-debug-logs"
+max_batch_size = 1
+max_batch_timeout = 1
+max_retries = 3
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["DeviceGuardDO"]
